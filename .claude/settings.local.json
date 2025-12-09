@@ -1,0 +1,36 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(go build:*)",
+      "Bash(go test:*)",
+      "Bash(git add:*)",
+      "Bash(git rm:*)",
+      "Bash(go run:*)",
+      "Bash(timeout 3 ./vexel:*)",
+      "Bash(timeout 5 ./vexel:*)",
+      "Bash(timeout 2 ./vexel:*)",
+      "Bash(python3:*)",
+      "Bash(source venv/bin/activate)",
+      "Bash(pip install:*)",
+      "Bash(python generate_golden.py:*)",
+      "WebFetch(domain:github.com)",
+      "WebSearch",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Bash(timeout 10 ./vexel:*)",
+      "Bash(timeout 8 ./vexel:*)",
+      "Bash(timeout 30 ./vexel:*)",
+      "Bash(timeout 15 ./vexel:*)",
+      "Bash(ls:*)",
+      "Bash(brew list:*)",
+      "Bash(curl:*)",
+      "Bash(pip3 install transformers sentencepiece)",
+      "Bash(source:*)",
+      "Bash(cat:*)",
+      "Bash(timeout 60 ./vexel:*)"
+    ]
+  },
+  "disabledMcpjsonServers": [
+    "repocast",
+    "proofcheck"
+  ]
+}
