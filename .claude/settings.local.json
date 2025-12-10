@@ -31,7 +31,27 @@
       "Bash(CGO_ENABLED=1 go test:*)",
       "Bash(file:*)",
       "Bash(go clean:*)",
-      "Bash(go tool cgo:*)"
+      "Bash(go tool cgo:*)",
+      "Bash(CGO_ENABLED=1 go run:*)",
+      "Bash(find:*)",
+      "Bash(brew install:*)",
+      "Bash(llama-cli:*)",
+      "Bash(git stash:*)",
+      "Bash(DEBUG_DECODE=1 timeout 10 ./vexel:*)",
+      "Bash(DEBUG_DECODE=1 timeout 30 ./vexel:*)",
+      "Bash(for prompt in \"Hello there\" \"The quick brown fox\" \"Once upon a time\" \"1 + 1 =\")",
+      "Bash(do)",
+      "Bash(echo:*)",
+      "Bash(done)",
+      "Bash(/tmp/benchmark_metal:*)",
+      "Bash(/tmp/test_metal_decode:*)",
+      "Bash(chmod:*)",
+      "Bash(/tmp/test_vexel_gpu.sh:*)",
+      "Bash(/tmp/test_llama_cpp.sh:*)",
+      "Bash(/tmp/test_vexel_completion.sh:*)",
+      "Bash(timeout 5 llama-cli:*)",
+      "Bash(timeout 10 llama-cli:*)",
+      "Bash(timeout 120 ./vexel:*)"
     ]
   },
   "disabledMcpjsonServers": [
