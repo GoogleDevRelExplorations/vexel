@@ -51,7 +51,16 @@
       "Bash(/tmp/test_vexel_completion.sh:*)",
       "Bash(timeout 5 llama-cli:*)",
       "Bash(timeout 10 llama-cli:*)",
-      "Bash(timeout 120 ./vexel:*)"
+      "Bash(timeout 120 ./vexel:*)",
+      "Bash(timeout 180 go run:*)",
+      "Bash(timeout 15 llama-cli:*)",
+      "Bash(DEBUG_DECODE=1 go run:*)",
+      "Bash(timeout 30 /tmp/vexel:*)",
+      "Bash(timeout:*)",
+      "Bash(llama-tokenize:*)",
+      "Bash(llama-simple:*)",
+      "Bash(xargs:*)",
+      "Bash(llama-logits:*)"
     ]
   },
   "disabledMcpjsonServers": [
