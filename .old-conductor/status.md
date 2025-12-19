@@ -1,13 +1,13 @@
 # Project Status
 
-**Last Updated:** 2025-12-13 08:10
+**Last Updated:** 2025-12-13 09:45
 **Status:** 🟢 On Track
 
 ## Current Phase
 Phase 9: Performance Optimization (Target: Match llama.cpp)
 
 ## Current Task
-Performance optimization - FP16 + batched copy complete.
+Analyzed llama.cpp kernel optimization patterns. Kernel-level improvements yielded minimal gains.
 
 ## Latest Performance Metrics (Warm Start)
 | Metric | Vexel | llama.cpp | Gap |
@@ -48,6 +48,15 @@ Performance optimization - FP16 + batched copy complete.
 Report: perf_reports/report-20251213-073746.md
 
 ## Recent Progress
+- [x] **Analyzed llama.cpp Metal kernel patterns (2025-12-13)**
+  - llama.cpp Q4_0 uses NR0=4 (4 rows/simdgroup), NSG=2 (2 simdgroups/threadgroup)
+  - Key optimization: Pre-scaling Y values to avoid inner loop multiplications
+  - Uses uint16 loads with masks (0x000F, 0x0F00, 0x00F0, 0xF000)
+  - **Testing results**: Pre-scaling optimization showed no improvement (~166 tok/s)
+  - **Conclusion**: Modern GPUs hide arithmetic latency; our kernel is memory-bound
+- [x] **Applied llama.cpp-style command buffer optimization (2025-12-13)**
+  - Switched to `commandBufferWithUnretainedReferences` for faster buffer creation
+  - Minimal impact (~1-2 tok/s improvement) since we're already batching
 - [x] **Tested Q4_0 kernel variants for decode (2025-12-13)**
   - Multi-output (8/tg): 167-168 tok/s (best)
   - NR2 (16/tg): 165 tok/s
@@ -101,13 +110,15 @@ Report: perf_reports/report-20251213-073746.md
 ## Next Actions (Priority Order)
 
 ### High Priority - Performance
-1. **Reduce cold start overhead**
-   - Shader compilation on first run causes ~3x slower prefill
-   - Consider pipeline caching or pre-compilation
+1. **Decode gap investigation**
+   - Current: 167 tok/s, llama.cpp: 258 tok/s (1.5x gap)
+   - Kernel optimizations (pre-scaling, vectorized loads) showed no improvement
+   - Likely cause: Different thread collaboration patterns or memory access coalescing
+   - Next step: Profile GPU utilization to identify bottleneck (compute vs memory)
 
-2. **Further decode optimization**
-   - Gap to llama.cpp: 1.6x (165 vs 258 tok/s)
-   - Memory bandwidth limited - investigate vectorized loads
+2. **Reduce cold start overhead**
+   - Shader compilation on first run causes ~2x slower prefill
+   - Consider pipeline caching or pre-compilation
 
 ### Medium Priority
 3. Profile and benchmark Q4_K model performance
