@@ -10812,9 +10812,16 @@ void metal_copy_from_buffer(void* dst, void* buffer, size_t size) {
     memcpy(dst, [buf contents], size);
 }
 
+// Forward declaration for batch mode check
+static inline bool is_batch_mode(void);
+
 // GPU-to-GPU buffer copy using blit encoder
 void metal_copy_buffer(void* queue, void* srcBuffer, size_t srcOffset,
                        void* dstBuffer, size_t dstOffset, size_t size) {
+    if (is_batch_mode()) {
+        metal_copy_buffer_batched(queue, srcBuffer, srcOffset, dstBuffer, dstOffset, size);
+        return;
+    }
     id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
     id<MTLBuffer> src = (__bridge id<MTLBuffer>)srcBuffer;
     id<MTLBuffer> dst = (__bridge id<MTLBuffer>)dstBuffer;
@@ -10826,7 +10833,6 @@ void metal_copy_buffer(void* queue, void* srcBuffer, size_t srcOffset,
     [blit endEncoding];
 
     [commandBuffer commit];
-    // [commandBuffer waitUntilCompleted]; // Make async to avoid CPU blocking
 }
 
 // Global batch state (thread-local would be better for multi-threading)
@@ -10848,9 +10854,6 @@ static inline uint64_t mach_to_ns(uint64_t mach_time_val) {
     }
     return mach_time_val * g_timebaseInfo.numer / g_timebaseInfo.denom;
 }
-
-// Forward declaration for batch mode check
-static inline bool is_batch_mode(void);
 
 // GPU-to-GPU buffer copy that integrates with command batching.
 // If in batch mode, ends compute encoder, does blit on same command buffer,
@@ -11155,8 +11158,9 @@ void metal_matvec_transposed_f32(void* queuePtr, void* pipelinePtr,
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
-    id<MTLCommandBuffer> cmdBuffer = [queue commandBuffer];
-    id<MTLComputeCommandEncoder> encoder = [cmdBuffer computeCommandEncoder];
+    id<MTLCommandBuffer> cmdBuffer;
+    bool shouldCommit;
+    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
@@ -11177,8 +11181,7 @@ void metal_matvec_transposed_f32(void* queuePtr, void* pipelinePtr,
     MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
 
     [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    [encoder endEncoding];
-    [cmdBuffer commit];
+    finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
 // Q4_0 quantized matrix-vector multiply: C = A @ B^T where B is Q4_0
