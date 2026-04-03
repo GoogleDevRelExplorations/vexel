@@ -493,9 +493,15 @@ func (b *Backend) AllocPermanent(bytes int) tensor.DevicePtr {
 
 // Free releases a Metal buffer.
 func (b *Backend) Free(ptr tensor.DevicePtr) {
-	if !ptr.IsNil() {
-		C.metal_release(unsafe.Pointer(ptr.Addr()))
+	if ptr.IsNil() {
+		return
 	}
+	// Safety check: If the pointer belongs to the scratch allocator, do NOT release it.
+	// The scratch buffer is managed by the backend and released in Close().
+	if b.scratch != nil && b.scratch.Contains(ptr) {
+		return
+	}
+	C.metal_release(unsafe.Pointer(ptr.Addr()))
 }
 
 // ResetPool returns all in-use buffers to the pool for reuse.
@@ -514,7 +520,7 @@ func (b *Backend) ToDevice(dst tensor.DevicePtr, src []byte) {
 	if dst.IsNil() || len(src) == 0 {
 		return
 	}
-	C.metal_copy_to_buffer(unsafe.Pointer(dst.Addr()), unsafe.Pointer(&src[0]), C.size_t(len(src)))
+	C.metal_copy_to_buffer(unsafe.Pointer(dst.Addr()), C.uint64_t(dst.Offset()), unsafe.Pointer(&src[0]), C.size_t(len(src)))
 }
 
 // ToHost copies data from device to host.
@@ -522,7 +528,7 @@ func (b *Backend) ToHost(dst []byte, src tensor.DevicePtr) {
 	if src.IsNil() || len(dst) == 0 {
 		return
 	}
-	C.metal_copy_from_buffer(unsafe.Pointer(&dst[0]), unsafe.Pointer(src.Addr()), C.size_t(len(dst)))
+	C.metal_copy_from_buffer(unsafe.Pointer(&dst[0]), unsafe.Pointer(src.Addr()), C.uint64_t(src.Offset()), C.size_t(len(dst)))
 }
 
 // Sync waits for all pending GPU operations to complete.
@@ -573,7 +579,6 @@ func (b *Backend) CopyBufferBatched(src tensor.DevicePtr, srcOffset int, dst ten
 // DeinterleaveQKV splits a fused [M, qkvDim] matmul output into separate Q, K, V buffers.
 // src: [M, qDim+2*kvDim] row-major (fused QKV output)
 // dstQ: [M, qDim], dstK: [M, kvDim], dstV: [M, kvDim]
-// All pointers support scratch-allocated offsets.
 func (b *Backend) DeinterleaveQKV(src, dstQ, dstK, dstV tensor.DevicePtr, seqLen, qDim, kvDim int) {
 	if b.deinterleaveQKVPipeline == nil {
 		panic("DeinterleaveQKV called but pipeline unavailable")
@@ -590,7 +595,6 @@ func (b *Backend) DeinterleaveQKV(src, dstQ, dstK, dstV tensor.DevicePtr, seqLen
 // Deinterleave2Way splits a fused [M, dim1+dim2] matmul output into separate A, B buffers.
 // src: [M, dim1+dim2] row-major (fused gate_up output)
 // dstA: [M, dim1], dstB: [M, dim2]
-// All pointers support scratch-allocated offsets.
 func (b *Backend) Deinterleave2Way(src, dstA, dstB tensor.DevicePtr, seqLen, dim1, dim2 int) {
 	if b.deinterleave2WayPipeline == nil {
 		panic("Deinterleave2Way called but pipeline unavailable")
@@ -648,9 +652,7 @@ func PrintGPUProfile() {
 // MatMul performs C = A @ B where A is [M,K], B is [K,N], C is [M,N].
 func (b *Backend) MatMul(a, bMat, out tensor.DevicePtr, m, n, k int) {
 	b.profiler.RecordDispatch("MatMul")
-	C.metal_matmul_f32(b.queue, b.matmulNonTransposedPipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(m), C.int(n), C.int(k))
+	C.metal_matmul_f32(b.queue, b.matmulNonTransposedPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(m), C.int(n), C.int(k))
 }
 
 // MatMulTransposed performs C = A @ B^T where A is [M,K], B is [N,K], C is [M,N].
@@ -658,27 +660,16 @@ func (b *Backend) MatMulTransposed(a, bMat, out tensor.DevicePtr, m, n, k int) {
 	b.profiler.RecordDispatch("MatMulTransposed")
 	if m == 1 && b.matvecPipeline != nil {
 		// Use optimized matrix-vector kernel for single-row case
-		C.metal_matvec_transposed_f32(b.queue, b.matvecPipeline,
-			unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-			C.int(n), C.int(k))
+		C.metal_matvec_transposed_f32(b.queue, b.matvecPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 	} else {
 		// Use transposed matmul kernel
-		C.metal_matmul_transposed_f32(b.queue, b.matmulPipeline,
-			unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-			C.int(m), C.int(n), C.int(k))
+		C.metal_matmul_transposed_f32(b.queue, b.matmulPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(m), C.int(n), C.int(k))
 	}
 }
 
 // MatMulQ4_0 performs C = A @ B^T where A is [M,K] in F32, B is [N,K] in Q4_0 format.
 // B contains raw Q4_0 data (18 bytes per 32 elements).
 func (b *Backend) MatMulQ4_0(a, bMat, out tensor.DevicePtr, m, n, k int) {
-	// Auto-detect scratch-allocated DevicePtrs (non-zero offset) and dispatch
-	// to offset-aware C functions. Pool-allocated ptrs have offset=0 so this
-	// is a no-op for the traditional path.
-	if a.Offset() != 0 || out.Offset() != 0 {
-		b.MatMulQ4_0Offset(a, bMat, out, m, n, k)
-		return
-	}
 	b.profiler.RecordDispatch("MatMulQ4_0")
 	if b.matvecQ4NR2Pipeline == nil {
 		panic("MatMulQ4_0 called but no matvecQ4NR2Pipeline available")
@@ -686,25 +677,17 @@ func (b *Backend) MatMulQ4_0(a, bMat, out tensor.DevicePtr, m, n, k int) {
 	if m == 1 {
 		// For partial blocks (K not multiple of 32), fall back to the scalar-safe single-output kernel.
 		if k%32 != 0 && b.matvecQ4Pipeline != nil {
-			C.metal_matvec_q4_0_transposed_f32(b.queue, b.matvecQ4Pipeline,
-				unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-				C.int(n), C.int(k))
+			C.metal_matvec_q4_0_transposed_f32(b.queue, b.matvecQ4Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 			return
 		}
 		// Single row (decode) - use v2 matvec (llama.cpp-matched: 64 threads, NR0=4, fused nibble-masking)
-		C.metal_matvec_q4_0_v2_f32(b.queue, b.matvecQ4V2Pipeline,
-			unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-			C.int(n), C.int(k))
+		C.metal_matvec_q4_0_v2_f32(b.queue, b.matvecQ4V2Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 	} else if m >= 8 && b.matmulQ4SimdgroupPipeline != nil {
 		// V1-blocked: 32×64×64 tiles, 8 SG, blocked 8×8 shared memory layout
-		C.metal_matmul_q4_0_simdgroup_f32(b.queue, b.matmulQ4SimdgroupPipeline,
-			unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-			C.int(m), C.int(n), C.int(k))
+		C.metal_matmul_q4_0_simdgroup_f32(b.queue, b.matmulQ4SimdgroupPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(m), C.int(n), C.int(k))
 	} else {
 		// Fallback: simple batched kernel (one threadgroup per output element)
-		C.metal_matmul_q4_0_batched_f32(b.queue, b.matmulQ4BatchedPipeline,
-			unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-			C.int(m), C.int(n), C.int(k))
+		C.metal_matmul_q4_0_batched_f32(b.queue, b.matmulQ4BatchedPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(m), C.int(n), C.int(k))
 	}
 }
 
@@ -712,18 +695,14 @@ func (b *Backend) MatMulQ4_0(a, bMat, out tensor.DevicePtr, m, n, k int) {
 // TILE_M=64, TILE_N=32, TILE_K=32, 4 SG, swizzled shared memory.
 func (b *Backend) MatMulQ4_0SimdgroupV2(a, bMat, out tensor.DevicePtr, m, n, k int) {
 	b.profiler.RecordDispatch("MatMulQ4_0V2")
-	C.metal_matmul_q4_0_simdgroup_v2_f32(b.queue, b.matmulQ4SimdgroupV2Pipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(m), C.int(n), C.int(k))
+	C.metal_matmul_q4_0_simdgroup_v2_f32(b.queue, b.matmulQ4SimdgroupV2Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(m), C.int(n), C.int(k))
 }
 
 // MatMulQ4_0SimdgroupV3 calls the v3 simdgroup GEMM kernel for A/B testing.
 // TILE_M=64, TILE_N=32, TILE_K=32, 4 SG, blocked 8×8 shared memory (llama.cpp layout).
 func (b *Backend) MatMulQ4_0SimdgroupV3(a, bMat, out tensor.DevicePtr, m, n, k int) {
 	b.profiler.RecordDispatch("MatMulQ4_0V3")
-	C.metal_matmul_q4_0_simdgroup_v3_f32(b.queue, b.matmulQ4SimdgroupV3Pipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(m), C.int(n), C.int(k))
+	C.metal_matmul_q4_0_simdgroup_v3_f32(b.queue, b.matmulQ4SimdgroupV3Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(m), C.int(n), C.int(k))
 }
 
 // MatVecQ4_0MultiOutput executes the 8-output-per-threadgroup kernel explicitly.
@@ -732,19 +711,13 @@ func (b *Backend) MatVecQ4_0MultiOutput(a, bMat, out tensor.DevicePtr, n, k int)
 	b.profiler.RecordDispatch("MatMulQ4_0")
 	switch {
 	case b.matvecQ4MultiOutputPipeline != nil:
-		C.metal_matvec_q4_0_multi_output_f32(b.queue, b.matvecQ4MultiOutputPipeline,
-			unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-			C.int(n), C.int(k))
+		C.metal_matvec_q4_0_multi_output_f32(b.queue, b.matvecQ4MultiOutputPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 	case b.matvecQ4NR2Pipeline != nil:
 		// Fallback to NR2 path if multi-output pipeline is unavailable.
-		C.metal_matvec_q4_0_nr2_f32(b.queue, b.matvecQ4NR2Pipeline,
-			unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-			C.int(n), C.int(k))
+		C.metal_matvec_q4_0_nr2_f32(b.queue, b.matvecQ4NR2Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 	case b.matvecQ4Pipeline != nil:
 		// Last resort: single-output matvec.
-		C.metal_matvec_q4_0_transposed_f32(b.queue, b.matvecQ4Pipeline,
-			unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-			C.int(n), C.int(k))
+		C.metal_matvec_q4_0_transposed_f32(b.queue, b.matvecQ4Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 	default:
 		panic("MatVecQ4_0MultiOutput called but no Q4 matvec pipeline available")
 	}
@@ -756,9 +729,7 @@ func (b *Backend) MatVecQ4_0NR4(a, bMat, out tensor.DevicePtr, n, k int) {
 	if b.matvecQ4NR4Pipeline == nil {
 		panic("MatVecQ4_0NR4 called but no matvecQ4NR4Pipeline available")
 	}
-	C.metal_matvec_q4_0_nr4_f32(b.queue, b.matvecQ4NR4Pipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k))
+	C.metal_matvec_q4_0_nr4_f32(b.queue, b.matvecQ4NR4Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 }
 
 // MatVecQ4_0V2 executes the v2 matvec kernel (llama.cpp-matched: 64 threads, NR0=4, fused nibble-masking).
@@ -768,9 +739,7 @@ func (b *Backend) MatVecQ4_0V2(a, bMat, out tensor.DevicePtr, n, k int) {
 	if b.matvecQ4V2Pipeline == nil {
 		panic("MatVecQ4_0V2 called but no matvecQ4V2Pipeline available")
 	}
-	C.metal_matvec_q4_0_v2_f32(b.queue, b.matvecQ4V2Pipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k))
+	C.metal_matvec_q4_0_v2_f32(b.queue, b.matvecQ4V2Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 }
 
 // MatMulQ6_K performs C = A @ B^T where A is [M,K] in F32, B is [N,K] in Q6_K format.
@@ -786,18 +755,14 @@ func (b *Backend) MatMulQ6_K(a, bMat, out tensor.DevicePtr, m, n, k int) {
 			q6kNR2DebugOnce.Do(func() {
 				fmt.Println("[DEBUG] Using Q6_K NR2 kernel for LM head")
 			})
-			C.metal_matvec_q6k_nr2_f32(b.queue, b.matvecQ6KNR2Pipeline,
-				unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-				C.int(n), C.int(k))
+			C.metal_matvec_q6k_nr2_f32(b.queue, b.matvecQ6KNR2Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 			return
 		}
 		// Fall back to original kernel
 		if b.matvecQ6KPipeline == nil {
 			panic("MatMulQ6_K called but no Q6_K pipeline available")
 		}
-		C.metal_matvec_q6k_multi_output_f32(b.queue, b.matvecQ6KPipeline,
-			unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-			C.int(n), C.int(k))
+		C.metal_matvec_q6k_multi_output_f32(b.queue, b.matvecQ6KPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 	} else {
 		// Looped matvec for prefill
 		stateRowBytes := uintptr(k * 4)
@@ -807,13 +772,9 @@ func (b *Backend) MatMulQ6_K(a, bMat, out tensor.DevicePtr, m, n, k int) {
 			rowOut := tensor.DevicePtrOffset(out, uintptr(i)*outRowBytes)
 
 			if b.matvecQ6KNR2Pipeline != nil {
-				C.metal_matvec_q6k_nr2_f32(b.queue, b.matvecQ6KNR2Pipeline,
-					unsafe.Pointer(rowA.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(rowOut.Addr()),
-					C.int(n), C.int(k))
+				C.metal_matvec_q6k_nr2_f32(b.queue, b.matvecQ6KNR2Pipeline, unsafe.Pointer(rowA.Addr()), C.uint64_t(rowA.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(rowOut.Addr()), C.uint64_t(rowOut.Offset()), C.int(n), C.int(k))
 			} else {
-				C.metal_matvec_q6k_multi_output_f32(b.queue, b.matvecQ6KPipeline,
-					unsafe.Pointer(rowA.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(rowOut.Addr()),
-					C.int(n), C.int(k))
+				C.metal_matvec_q6k_multi_output_f32(b.queue, b.matvecQ6KPipeline, unsafe.Pointer(rowA.Addr()), C.uint64_t(rowA.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(rowOut.Addr()), C.uint64_t(rowOut.Offset()), C.int(n), C.int(k))
 			}
 		}
 	}
@@ -886,11 +847,7 @@ func (b *Backend) MatMulQ4_K_FusedRMSNormQKV_F16(x, normWeight, wq, wk, wv, outQ
 	if b.matvecQ4KFusedRMSNormQKVF16Pipeline == nil {
 		panic("MatMulQ4_K_FusedRMSNormQKV_F16 called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_fused_rmsnorm_qkv_f16(b.queue, b.matvecQ4KFusedRMSNormQKVF16Pipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(wq.Addr()), unsafe.Pointer(wk.Addr()), unsafe.Pointer(wv.Addr()),
-		unsafe.Pointer(outQ.Addr()), unsafe.Pointer(outK.Addr()), unsafe.Pointer(outV.Addr()),
-		C.int(qDim), C.int(kvDim), C.int(k), C.float(eps))
+	C.metal_matvec_q4k_fused_rmsnorm_qkv_f16(b.queue, b.matvecQ4KFusedRMSNormQKVF16Pipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(wq.Addr()), C.uint64_t(wq.Offset()), unsafe.Pointer(wk.Addr()), C.uint64_t(wk.Offset()), unsafe.Pointer(wv.Addr()), C.uint64_t(wv.Offset()), unsafe.Pointer(outQ.Addr()), C.uint64_t(outQ.Offset()), unsafe.Pointer(outK.Addr()), C.uint64_t(outK.Offset()), unsafe.Pointer(outV.Addr()), C.uint64_t(outV.Offset()), C.int(qDim), C.int(kvDim), C.int(k), C.float(eps))
 }
 
 // MatMulQ4_K_FusedRMSNormQKV_NR2_F16 performs fused RMSNorm + Q/K/V projections with Q4_K weights.
@@ -902,11 +859,7 @@ func (b *Backend) MatMulQ4_K_FusedRMSNormQKV_NR2_F16(x, normWeight, wq, wk, wv, 
 	if b.matvecQ4KFusedRMSNormQKVNR2F16Pipeline == nil {
 		panic("MatMulQ4_K_FusedRMSNormQKV_NR2_F16 called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_fused_rmsnorm_qkv_nr2_f16(b.queue, b.matvecQ4KFusedRMSNormQKVNR2F16Pipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(wq.Addr()), unsafe.Pointer(wk.Addr()), unsafe.Pointer(wv.Addr()),
-		unsafe.Pointer(outQ.Addr()), unsafe.Pointer(outK.Addr()), unsafe.Pointer(outV.Addr()),
-		C.int(qDim), C.int(kvDim), C.int(k), C.float(eps))
+	C.metal_matvec_q4k_fused_rmsnorm_qkv_nr2_f16(b.queue, b.matvecQ4KFusedRMSNormQKVNR2F16Pipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(wq.Addr()), C.uint64_t(wq.Offset()), unsafe.Pointer(wk.Addr()), C.uint64_t(wk.Offset()), unsafe.Pointer(wv.Addr()), C.uint64_t(wv.Offset()), unsafe.Pointer(outQ.Addr()), C.uint64_t(outQ.Offset()), unsafe.Pointer(outK.Addr()), C.uint64_t(outK.Offset()), unsafe.Pointer(outV.Addr()), C.uint64_t(outV.Offset()), C.int(qDim), C.int(kvDim), C.int(k), C.float(eps))
 }
 
 // MatMulQ4_K_FusedRMSNormQKVRoPEScatter_F16 performs fused RMSNorm + QKV + RoPE + KV scatter
@@ -919,13 +872,7 @@ func (b *Backend) MatMulQ4_K_FusedRMSNormQKVRoPEScatter_F16(
 	if b.matvecQ4KFusedRMSNormQKVRoPEScatterF16Pipeline == nil {
 		panic("MatMulQ4_K_FusedRMSNormQKVRoPEScatter_F16 called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_fused_rmsnorm_qkv_rope_scatter_f16(b.queue, b.matvecQ4KFusedRMSNormQKVRoPEScatterF16Pipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(wq.Addr()), unsafe.Pointer(wk.Addr()), unsafe.Pointer(wv.Addr()),
-		unsafe.Pointer(outQ.Addr()), unsafe.Pointer(kCache.Addr()), unsafe.Pointer(vCache.Addr()),
-		C.int(qDim), C.int(kvDim), C.int(k), C.float(eps),
-		C.int(headDim), C.int(ropeDim), C.int(startPos),
-		C.float(theta), C.int(maxSeqLen), C.int(seqPos))
+	C.metal_matvec_q4k_fused_rmsnorm_qkv_rope_scatter_f16(b.queue, b.matvecQ4KFusedRMSNormQKVRoPEScatterF16Pipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(wq.Addr()), C.uint64_t(wq.Offset()), unsafe.Pointer(wk.Addr()), C.uint64_t(wk.Offset()), unsafe.Pointer(wv.Addr()), C.uint64_t(wv.Offset()), unsafe.Pointer(outQ.Addr()), C.uint64_t(outQ.Offset()), unsafe.Pointer(kCache.Addr()), C.uint64_t(kCache.Offset()), unsafe.Pointer(vCache.Addr()), C.uint64_t(vCache.Offset()), C.int(qDim), C.int(kvDim), C.int(k), C.float(eps), C.int(headDim), C.int(ropeDim), C.int(startPos), C.float(theta), C.int(maxSeqLen), C.int(seqPos))
 }
 
 // MatMulQ4_K_FusedRMSNormQKVRoPEScatter_NR2_F16 performs fused RMSNorm + QKV + RoPE + KV scatter
@@ -938,13 +885,7 @@ func (b *Backend) MatMulQ4_K_FusedRMSNormQKVRoPEScatter_NR2_F16(
 	if b.matvecQ4KFusedRMSNormQKVRoPEScatterNR2F16Pipeline == nil {
 		panic("MatMulQ4_K_FusedRMSNormQKVRoPEScatter_NR2_F16 called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_fused_rmsnorm_qkv_rope_scatter_nr2_f16(b.queue, b.matvecQ4KFusedRMSNormQKVRoPEScatterNR2F16Pipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(wq.Addr()), unsafe.Pointer(wk.Addr()), unsafe.Pointer(wv.Addr()),
-		unsafe.Pointer(outQ.Addr()), unsafe.Pointer(kCache.Addr()), unsafe.Pointer(vCache.Addr()),
-		C.int(qDim), C.int(kvDim), C.int(k), C.float(eps),
-		C.int(headDim), C.int(ropeDim), C.int(startPos),
-		C.float(theta), C.int(maxSeqLen), C.int(seqPos))
+	C.metal_matvec_q4k_fused_rmsnorm_qkv_rope_scatter_nr2_f16(b.queue, b.matvecQ4KFusedRMSNormQKVRoPEScatterNR2F16Pipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(wq.Addr()), C.uint64_t(wq.Offset()), unsafe.Pointer(wk.Addr()), C.uint64_t(wk.Offset()), unsafe.Pointer(wv.Addr()), C.uint64_t(wv.Offset()), unsafe.Pointer(outQ.Addr()), C.uint64_t(outQ.Offset()), unsafe.Pointer(kCache.Addr()), C.uint64_t(kCache.Offset()), unsafe.Pointer(vCache.Addr()), C.uint64_t(vCache.Offset()), C.int(qDim), C.int(kvDim), C.int(k), C.float(eps), C.int(headDim), C.int(ropeDim), C.int(startPos), C.float(theta), C.int(maxSeqLen), C.int(seqPos))
 }
 
 // MatMulQ4_K_FusedRMSNormMLP performs fused RMSNorm + MLP: SiLU(RMSNorm(x) @ W1) * (RMSNorm(x) @ W3).
@@ -954,10 +895,7 @@ func (b *Backend) MatMulQ4_K_FusedRMSNormMLP(x, normWeight, w1, w3, out tensor.D
 	if b.matvecQ4KFusedRMSNormMLPPipeline == nil {
 		panic("MatMulQ4_K_FusedRMSNormMLP called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_fused_rmsnorm_mlp_f32(b.queue, b.matvecQ4KFusedRMSNormMLPPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(w1.Addr()), unsafe.Pointer(w3.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k), C.float(eps))
+	C.metal_matvec_q4k_fused_rmsnorm_mlp_f32(b.queue, b.matvecQ4KFusedRMSNormMLPPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(w1.Addr()), C.uint64_t(w1.Offset()), unsafe.Pointer(w3.Addr()), C.uint64_t(w3.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k), C.float(eps))
 }
 
 // MatMulQ4_K_FusedRMSNormMLP_F16Out performs fused RMSNorm + MLP with FP16 output.
@@ -968,10 +906,7 @@ func (b *Backend) MatMulQ4_K_FusedRMSNormMLP_F16Out(x, normWeight, w1, w3, out t
 	if b.matvecQ4KFusedRMSNormMLPF16OutPipeline == nil {
 		panic("MatMulQ4_K_FusedRMSNormMLP_F16Out called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_fused_rmsnorm_mlp_f16out(b.queue, b.matvecQ4KFusedRMSNormMLPF16OutPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(w1.Addr()), unsafe.Pointer(w3.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k), C.float(eps))
+	C.metal_matvec_q4k_fused_rmsnorm_mlp_f16out(b.queue, b.matvecQ4KFusedRMSNormMLPF16OutPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(w1.Addr()), C.uint64_t(w1.Offset()), unsafe.Pointer(w3.Addr()), C.uint64_t(w3.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k), C.float(eps))
 }
 
 // MatMulQ4_K_FusedRMSNormMLP_NR1 performs NR1 variant of fused RMSNorm+MLP.
@@ -982,10 +917,7 @@ func (b *Backend) MatMulQ4_K_FusedRMSNormMLP_NR1(x, normWeight, w1, w3, out tens
 	if b.matvecQ4KFusedRMSNormMLPNR1Pipeline == nil {
 		panic("MatMulQ4_K_FusedRMSNormMLP_NR1 called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_fused_rmsnorm_mlp_nr1_f32(b.queue, b.matvecQ4KFusedRMSNormMLPNR1Pipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(w1.Addr()), unsafe.Pointer(w3.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k), C.float(eps))
+	C.metal_matvec_q4k_fused_rmsnorm_mlp_nr1_f32(b.queue, b.matvecQ4KFusedRMSNormMLPNR1Pipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(w1.Addr()), C.uint64_t(w1.Offset()), unsafe.Pointer(w3.Addr()), C.uint64_t(w3.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k), C.float(eps))
 }
 
 // MatMulQ4_K_FusedRMSNormMLP_NR1_F16Out is the FP16-output version of the NR1 variant.
@@ -994,10 +926,7 @@ func (b *Backend) MatMulQ4_K_FusedRMSNormMLP_NR1_F16Out(x, normWeight, w1, w3, o
 	if b.matvecQ4KFusedRMSNormMLPNR1F16OutPipeline == nil {
 		panic("MatMulQ4_K_FusedRMSNormMLP_NR1_F16Out called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_fused_rmsnorm_mlp_nr1_f16out(b.queue, b.matvecQ4KFusedRMSNormMLPNR1F16OutPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(w1.Addr()), unsafe.Pointer(w3.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k), C.float(eps))
+	C.metal_matvec_q4k_fused_rmsnorm_mlp_nr1_f16out(b.queue, b.matvecQ4KFusedRMSNormMLPNR1F16OutPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(w1.Addr()), C.uint64_t(w1.Offset()), unsafe.Pointer(w3.Addr()), C.uint64_t(w3.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k), C.float(eps))
 }
 
 // MatMulQ4_K_FusedMLP performs fused MLP: SiLU(x @ W1) * (x @ W3) with Q4_K weights.
@@ -1010,10 +939,7 @@ func (b *Backend) MatMulQ4_K_FusedMLP(x, w1, w3, out tensor.DevicePtr, m, n, k i
 	if b.matvecQ4KFusedMLPPipeline == nil {
 		panic("MatMulQ4_K_FusedMLP called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_fused_mlp_f32(b.queue, b.matvecQ4KFusedMLPPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(w1.Addr()),
-		unsafe.Pointer(w3.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k))
+	C.metal_matvec_q4k_fused_mlp_f32(b.queue, b.matvecQ4KFusedMLPPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(w1.Addr()), C.uint64_t(w1.Offset()), unsafe.Pointer(w3.Addr()), C.uint64_t(w3.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 }
 
 // MatMulQ4_K_FusedRMSNormOut_F32 performs fused RMSNorm + Q4_K matvec.
@@ -1025,10 +951,7 @@ func (b *Backend) MatMulQ4_K_FusedRMSNormOut_F32(x, normWeight, w, out tensor.De
 	if b.matvecQ4KFusedRMSNormOutF32Pipeline == nil {
 		panic("MatMulQ4_K_FusedRMSNormOut_F32 called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_fused_rmsnorm_out_f32(b.queue, b.matvecQ4KFusedRMSNormOutF32Pipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(w.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k), C.float(eps))
+	C.metal_matvec_q4k_fused_rmsnorm_out_f32(b.queue, b.matvecQ4KFusedRMSNormOutF32Pipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(w.Addr()), C.uint64_t(w.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k), C.float(eps))
 }
 
 // MatMulQ4_K_FusedSiLUMulAdd performs W2 matvec with inline SiLU_Mul + residual add.
@@ -1039,10 +962,7 @@ func (b *Backend) MatMulQ4_K_FusedSiLUMulAdd(gate, up, w, residual tensor.Device
 	if b.matvecQ4KFusedSiLUMulAddF32Pipeline == nil {
 		panic("MatMulQ4_K_FusedSiLUMulAdd called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_fused_silumul_add_f32(b.queue, b.matvecQ4KFusedSiLUMulAddF32Pipeline,
-		unsafe.Pointer(gate.Addr()), unsafe.Pointer(up.Addr()),
-		unsafe.Pointer(w.Addr()), unsafe.Pointer(residual.Addr()),
-		C.int(n), C.int(k))
+	C.metal_matvec_q4k_fused_silumul_add_f32(b.queue, b.matvecQ4KFusedSiLUMulAddF32Pipeline, unsafe.Pointer(gate.Addr()), C.uint64_t(gate.Offset()), unsafe.Pointer(up.Addr()), C.uint64_t(up.Offset()), unsafe.Pointer(w.Addr()), C.uint64_t(w.Offset()), unsafe.Pointer(residual.Addr()), C.uint64_t(residual.Offset()), C.int(n), C.int(k))
 }
 
 // MatMulQ4_K_F16In performs Q4_K matvec with FP16 input, FP32 output.
@@ -1052,9 +972,7 @@ func (b *Backend) MatMulQ4_K_F16In(a, bMat, out tensor.DevicePtr, n, k int) {
 	if b.matvecQ4KF16InPipeline == nil {
 		panic("MatMulQ4_K_F16In called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_f16in_f32(b.queue, b.matvecQ4KF16InPipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k))
+	C.metal_matvec_q4k_f16in_f32(b.queue, b.matvecQ4KF16InPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 }
 
 // MatMulQ4_K_F16InAdd performs Q4_K matvec with FP16 input and ADDS to output: out += a_f16 @ B^T.
@@ -1064,9 +982,7 @@ func (b *Backend) MatMulQ4_K_F16InAdd(a, bMat, out tensor.DevicePtr, n, k int) {
 	if b.matvecQ4KF16InAddPipeline == nil {
 		panic("MatMulQ4_K_F16InAdd called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_f16in_add_f32(b.queue, b.matvecQ4KF16InAddPipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k))
+	C.metal_matvec_q4k_f16in_add_f32(b.queue, b.matvecQ4KF16InAddPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 }
 
 // MatMulQ4_K_Add performs Q4_K matvec and ADDS result to output: out += a @ B^T.
@@ -1076,9 +992,7 @@ func (b *Backend) MatMulQ4_K_Add(a, bMat, out tensor.DevicePtr, n, k int) {
 	if b.matvecQ4KAddPipeline == nil {
 		panic("MatMulQ4_K_Add called but pipeline unavailable")
 	}
-	C.metal_matvec_q4k_add_f32(b.queue, b.matvecQ4KAddPipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k))
+	C.metal_matvec_q4k_add_f32(b.queue, b.matvecQ4KAddPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 }
 
 // MatMulQ5_K performs C = A @ B^T where A is [M,K] in F32, B is [N,K] in Q5_K format.
@@ -1087,23 +1001,6 @@ func (b *Backend) MatMulQ4_K_Add(a, bMat, out tensor.DevicePtr, n, k int) {
 func (b *Backend) MatMulQ5_K(a, bMat, out tensor.DevicePtr, m, n, k int) {
 	b.profiler.RecordDispatch("MatMulQ5_K")
 	if m == 1 {
-		// if b.matvecQ5KNR2Pipeline != nil {
-		// 	offsets := []C.uint64_t{
-		// 		C.uint64_t(a.Offset()),
-		// 		C.uint64_t(bMat.Offset()),
-		// 		C.uint64_t(out.Offset()),
-		// 	}
-		// 	C.metal_matvec_q5k_nr2_f32_v4(
-		// 		b.queue,
-		// 		b.matvecQ5KNR2Pipeline,
-		// 		unsafe.Pointer(a.Addr()),
-		// 		unsafe.Pointer(bMat.Addr()),
-		// 		unsafe.Pointer(out.Addr()),
-		// 		C.int(n),
-		// 		C.int(k),
-		// 		unsafe.Pointer(&offsets[0]))
-		// 	return
-		// }
 		if b.matvecQ5KPipeline == nil {
 			panic("MatMulQ5_K called but no matvecQ5KPipeline available")
 		}
@@ -1191,18 +1088,8 @@ func (b *Backend) MatMulQ4_0_FusedRMSNorm(x, normWeight, wMat, out tensor.Device
 	if b.matvecQ4FusedRMSNormPipeline == nil {
 		panic("MatMulQ4_0_FusedRMSNorm called but pipeline unavailable")
 	}
-	if out.Offset() != 0 {
-		C.metal_matvec_q4_0_fused_rmsnorm_f32_offset(b.queue, b.matvecQ4FusedRMSNormPipeline,
-			unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-			unsafe.Pointer(wMat.Addr()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-			C.int(n), C.int(k), C.float(eps))
-		return
-	}
-	C.metal_matvec_q4_0_fused_rmsnorm_f32(b.queue, b.matvecQ4FusedRMSNormPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(wMat.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k), C.float(eps))
+	
+	C.metal_matvec_q4_0_fused_rmsnorm_f32(b.queue, b.matvecQ4FusedRMSNormPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(wMat.Addr()), C.uint64_t(wMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k), C.float(eps))
 }
 
 // MatMulQ4_0_FusedRMSNormF16 performs fused RMSNorm + Q4_0 matmul with FP16 output.
@@ -1215,10 +1102,7 @@ func (b *Backend) MatMulQ4_0_FusedRMSNormF16(x, normWeight, wMat, out tensor.Dev
 	if b.matvecQ4FusedRMSNormF16Pipeline == nil {
 		panic("MatMulQ4_0_FusedRMSNormF16 called but pipeline unavailable")
 	}
-	C.metal_matvec_q4_0_fused_rmsnorm_f16_out(b.queue, b.matvecQ4FusedRMSNormF16Pipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(wMat.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k), C.float(eps))
+	C.metal_matvec_q4_0_fused_rmsnorm_f16_out(b.queue, b.matvecQ4FusedRMSNormF16Pipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(wMat.Addr()), C.uint64_t(wMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k), C.float(eps))
 }
 
 // MatMulQ4_0_FusedRMSNormQKV_F16 performs fused RMSNorm + Q/K/V projections in a single dispatch.
@@ -1229,11 +1113,7 @@ func (b *Backend) MatMulQ4_0_FusedRMSNormQKV_F16(x, normWeight, wq, wk, wv, outQ
 	if b.matvecQ4FusedRMSNormQKVF16Pipeline == nil {
 		panic("MatMulQ4_0_FusedRMSNormQKV_F16 called but pipeline unavailable")
 	}
-	C.metal_matvec_q4_0_fused_rmsnorm_qkv_f16(b.queue, b.matvecQ4FusedRMSNormQKVF16Pipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(wq.Addr()), unsafe.Pointer(wk.Addr()), unsafe.Pointer(wv.Addr()),
-		unsafe.Pointer(outQ.Addr()), unsafe.Pointer(outK.Addr()), unsafe.Pointer(outV.Addr()),
-		C.int(qDim), C.int(kvDim), C.int(k), C.float(eps))
+	C.metal_matvec_q4_0_fused_rmsnorm_qkv_f16(b.queue, b.matvecQ4FusedRMSNormQKVF16Pipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(wq.Addr()), C.uint64_t(wq.Offset()), unsafe.Pointer(wk.Addr()), C.uint64_t(wk.Offset()), unsafe.Pointer(wv.Addr()), C.uint64_t(wv.Offset()), unsafe.Pointer(outQ.Addr()), C.uint64_t(outQ.Offset()), unsafe.Pointer(outK.Addr()), C.uint64_t(outK.Offset()), unsafe.Pointer(outV.Addr()), C.uint64_t(outV.Offset()), C.int(qDim), C.int(kvDim), C.int(k), C.float(eps))
 }
 
 // MatMulQ4_0_FusedRMSNormQKVRoPEScatter_F16 performs fused RMSNorm + Q/K/V + RoPE + KV Scatter.
@@ -1248,13 +1128,7 @@ func (b *Backend) MatMulQ4_0_FusedRMSNormQKVRoPEScatter_F16(
 	if b.matvecQ4FusedRMSNormQKVRoPEScatterF16Pipeline == nil {
 		panic("MatMulQ4_0_FusedRMSNormQKVRoPEScatter_F16 called but pipeline unavailable")
 	}
-	C.metal_matvec_q4_0_fused_rmsnorm_qkv_rope_scatter_f16(b.queue, b.matvecQ4FusedRMSNormQKVRoPEScatterF16Pipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(wq.Addr()), unsafe.Pointer(wk.Addr()), unsafe.Pointer(wv.Addr()),
-		unsafe.Pointer(outQ.Addr()), unsafe.Pointer(kCache.Addr()), unsafe.Pointer(vCache.Addr()),
-		C.int(qDim), C.int(kvDim), C.int(k), C.float(eps),
-		C.int(headDim), C.int(ropeDim), C.int(startPos),
-		C.float(theta), C.int(maxSeqLen), C.int(seqPos))
+	C.metal_matvec_q4_0_fused_rmsnorm_qkv_rope_scatter_f16(b.queue, b.matvecQ4FusedRMSNormQKVRoPEScatterF16Pipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(wq.Addr()), C.uint64_t(wq.Offset()), unsafe.Pointer(wk.Addr()), C.uint64_t(wk.Offset()), unsafe.Pointer(wv.Addr()), C.uint64_t(wv.Offset()), unsafe.Pointer(outQ.Addr()), C.uint64_t(outQ.Offset()), unsafe.Pointer(kCache.Addr()), C.uint64_t(kCache.Offset()), unsafe.Pointer(vCache.Addr()), C.uint64_t(vCache.Offset()), C.int(qDim), C.int(kvDim), C.int(k), C.float(eps), C.int(headDim), C.int(ropeDim), C.int(startPos), C.float(theta), C.int(maxSeqLen), C.int(seqPos))
 }
 
 // MatMulQ4_0_FusedMLP performs fused MLP: SiLU(x @ W1) * (x @ W3).
@@ -1267,18 +1141,8 @@ func (b *Backend) MatMulQ4_0_FusedMLP(x, w1, w3, out tensor.DevicePtr, m, n, k i
 	if b.matvecQ4FusedMLPPipeline == nil {
 		panic("MatMulQ4_0_FusedMLP called but pipeline unavailable")
 	}
-	if x.Offset() != 0 || out.Offset() != 0 {
-		C.metal_matvec_q4_0_fused_mlp_f32_offset(b.queue, b.matvecQ4FusedMLPPipeline,
-			unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()),
-			unsafe.Pointer(w1.Addr()), unsafe.Pointer(w3.Addr()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-			C.int(n), C.int(k))
-		return
-	}
-	C.metal_matvec_q4_0_fused_mlp_f32(b.queue, b.matvecQ4FusedMLPPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(w1.Addr()),
-		unsafe.Pointer(w3.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k))
+	
+	C.metal_matvec_q4_0_fused_mlp_f32(b.queue, b.matvecQ4FusedMLPPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(w1.Addr()), C.uint64_t(w1.Offset()), unsafe.Pointer(w3.Addr()), C.uint64_t(w3.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 }
 
 // MatMulQ4_0_FusedAddRMSNormMLP fuses Add+RMSNorm+MLP into a single dispatch.
@@ -1289,22 +1153,8 @@ func (b *Backend) MatMulQ4_0_FusedAddRMSNormMLP(x, woOutput, normWeight, w1, w3,
 	if b.matvecQ4FusedAddRMSNormMLPPipeline == nil {
 		panic("MatMulQ4_0_FusedAddRMSNormMLP called but pipeline unavailable")
 	}
-	if x.Offset() != 0 || woOutput.Offset() != 0 || out.Offset() != 0 {
-		C.metal_matvec_q4_0_fused_addrmsnorm_mlp_f32_offset(b.queue, b.matvecQ4FusedAddRMSNormMLPPipeline,
-			unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()),
-			unsafe.Pointer(woOutput.Addr()), C.uint64_t(woOutput.Offset()),
-			unsafe.Pointer(normWeight.Addr()),
-			unsafe.Pointer(w1.Addr()), unsafe.Pointer(w3.Addr()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-			C.int(n), C.int(k), C.float(eps))
-		return
-	}
-	C.metal_matvec_q4_0_fused_addrmsnorm_mlp_f32(b.queue, b.matvecQ4FusedAddRMSNormMLPPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(woOutput.Addr()),
-		unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(w1.Addr()), unsafe.Pointer(w3.Addr()),
-		unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k), C.float(eps))
+	
+	C.metal_matvec_q4_0_fused_addrmsnorm_mlp_f32(b.queue, b.matvecQ4FusedAddRMSNormMLPPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(woOutput.Addr()), C.uint64_t(woOutput.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(w1.Addr()), C.uint64_t(w1.Offset()), unsafe.Pointer(w3.Addr()), C.uint64_t(w3.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k), C.float(eps))
 }
 
 // MatMulQ4_0_FusedRMSNormMLP performs fused RMSNorm + W1/W3 SwiGLU MLP (no add).
@@ -1315,21 +1165,8 @@ func (b *Backend) MatMulQ4_0_FusedRMSNormMLP(x, normWeight, w1, w3, out tensor.D
 	if b.matvecQ4FusedRMSNormMLPPipeline == nil {
 		panic("MatMulQ4_0_FusedRMSNormMLP called but pipeline unavailable")
 	}
-	if x.Offset() != 0 || out.Offset() != 0 {
-		C.metal_matvec_q4_0_fused_rmsnorm_mlp_f32_offset(b.queue, b.matvecQ4FusedRMSNormMLPPipeline,
-			unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()),
-			unsafe.Pointer(normWeight.Addr()),
-			unsafe.Pointer(w1.Addr()), unsafe.Pointer(w3.Addr()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-			C.int(n), C.int(k), C.float(eps))
-		return
-	}
-	C.metal_matvec_q4_0_fused_rmsnorm_mlp_f32(b.queue, b.matvecQ4FusedRMSNormMLPPipeline,
-		unsafe.Pointer(x.Addr()),
-		unsafe.Pointer(normWeight.Addr()),
-		unsafe.Pointer(w1.Addr()), unsafe.Pointer(w3.Addr()),
-		unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k), C.float(eps))
+	
+	C.metal_matvec_q4_0_fused_rmsnorm_mlp_f32(b.queue, b.matvecQ4FusedRMSNormMLPPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(normWeight.Addr()), C.uint64_t(normWeight.Offset()), unsafe.Pointer(w1.Addr()), C.uint64_t(w1.Offset()), unsafe.Pointer(w3.Addr()), C.uint64_t(w3.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k), C.float(eps))
 }
 
 // MatMulQ4_0_F16InAdd performs Q4_0 matvec with FP16 input and accumulates into output:
@@ -1339,9 +1176,7 @@ func (b *Backend) MatMulQ4_0_F16InAdd(a, bMat, out tensor.DevicePtr, n, k int) {
 	if b.matvecQ4V2F16InAddPipeline == nil {
 		panic("MatMulQ4_0_F16InAdd called but pipeline unavailable")
 	}
-	C.metal_matvec_q4_0_v2_f16in_add_f32(b.queue, b.matvecQ4V2F16InAddPipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(n), C.int(k))
+	C.metal_matvec_q4_0_v2_f16in_add_f32(b.queue, b.matvecQ4V2F16InAddPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 }
 
 // MatMulQ4_0_Add2 performs Q4_0 matvec and adds BOTH the result AND a deferred residual:
@@ -1351,30 +1186,17 @@ func (b *Backend) MatMulQ4_0_Add2(a, bMat, out, residual tensor.DevicePtr, n, k 
 	if b.matvecQ4V2Add2Pipeline == nil {
 		panic("MatMulQ4_0_Add2 called but pipeline unavailable")
 	}
-	if a.Offset() != 0 || out.Offset() != 0 || residual.Offset() != 0 {
-		C.metal_matvec_q4_0_v2_add2_f32_offset(b.queue, b.matvecQ4V2Add2Pipeline,
-			unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
-			unsafe.Pointer(bMat.Addr()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-			unsafe.Pointer(residual.Addr()), C.uint64_t(residual.Offset()),
-			C.int(n), C.int(k))
-		return
-	}
-	C.metal_matvec_q4_0_v2_add2_f32(b.queue, b.matvecQ4V2Add2Pipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()),
-		unsafe.Pointer(out.Addr()), unsafe.Pointer(residual.Addr()),
-		C.int(n), C.int(k))
+	
+	C.metal_matvec_q4_0_v2_add2_f32(b.queue, b.matvecQ4V2Add2Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), unsafe.Pointer(residual.Addr()), C.uint64_t(residual.Offset()), C.int(n), C.int(k))
 }
 
 // RMSNorm performs RMS normalization.
 func (b *Backend) RMSNorm(x, weight, out tensor.DevicePtr, rows, cols int, eps float32) {
-	if x.Offset() != 0 || out.Offset() != 0 {
-		b.RMSNormOffset(x, weight, out, rows, cols, eps)
-		return
-	}
 	b.profiler.RecordDispatch("RMSNorm")
 	C.metal_rmsnorm_f32(b.queue, b.rmsnormPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(weight.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()),
+		unsafe.Pointer(weight.Addr()), C.uint64_t(weight.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(rows), C.int(cols), C.float(eps))
 }
 
@@ -1382,34 +1204,26 @@ func (b *Backend) RMSNorm(x, weight, out tensor.DevicePtr, rows, cols int, eps f
 // out = (x - mean) / sqrt(var + eps) * weight + bias
 func (b *Backend) LayerNorm(x, weight, bias, out tensor.DevicePtr, rows, cols int, eps float32) {
 	b.profiler.RecordDispatch("LayerNorm")
-	C.metal_layernorm_f32(b.queue, b.layernormPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(weight.Addr()),
-		unsafe.Pointer(bias.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(rows), C.int(cols), C.float(eps))
+	C.metal_layernorm_f32(b.queue, b.layernormPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(weight.Addr()), C.uint64_t(weight.Offset()), unsafe.Pointer(bias.Addr()), C.uint64_t(bias.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(rows), C.int(cols), C.float(eps))
 }
 
 // GELU applies the GELU activation function.
 // out = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
 func (b *Backend) GELU(x, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("GELU")
-	C.metal_gelu_f32(b.queue, b.geluPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	C.metal_gelu_f32(b.queue, b.geluPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // GELUMul performs fused gelu(gate) * up operation (GeGLU for Gemma).
 func (b *Backend) GELUMul(gate, up, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("GELUMul")
-	C.metal_gelu_mul_f32(b.queue, b.geluMulPipeline,
-		unsafe.Pointer(gate.Addr()), unsafe.Pointer(up.Addr()),
-		unsafe.Pointer(out.Addr()), C.int(n))
+	C.metal_gelu_mul_f32(b.queue, b.geluMulPipeline, unsafe.Pointer(gate.Addr()), C.uint64_t(gate.Offset()), unsafe.Pointer(up.Addr()), C.uint64_t(up.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // AddBias adds bias to each row: out[row, col] = x[row, col] + bias[col]
 func (b *Backend) AddBias(x, bias, out tensor.DevicePtr, rows, cols int) {
 	b.profiler.RecordDispatch("AddBias")
-	C.metal_add_bias_f32(b.queue, b.addBiasPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(bias.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(rows), C.int(cols))
+	C.metal_add_bias_f32(b.queue, b.addBiasPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(bias.Addr()), C.uint64_t(bias.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(rows), C.int(cols))
 }
 
 // AddRMSNorm performs fused residual addition + RMSNorm.
@@ -1417,29 +1231,15 @@ func (b *Backend) AddBias(x, bias, out tensor.DevicePtr, rows, cols int) {
 // This saves one memory round-trip compared to separate Add + RMSNorm.
 func (b *Backend) AddRMSNorm(x, residual, weight, out tensor.DevicePtr, rows, cols int, eps float32) {
 	b.profiler.RecordDispatch("AddRMSNorm")
-	if residual.Offset() != 0 || out.Offset() != 0 {
-		C.metal_add_rmsnorm_f32_offset(b.queue, b.addRMSNormPipeline,
-			unsafe.Pointer(x.Addr()),
-			unsafe.Pointer(residual.Addr()), C.uint64_t(residual.Offset()),
-			unsafe.Pointer(weight.Addr()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-			C.int(rows), C.int(cols), C.float(eps))
-		return
-	}
-	C.metal_add_rmsnorm_f32(b.queue, b.addRMSNormPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(residual.Addr()),
-		unsafe.Pointer(weight.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(rows), C.int(cols), C.float(eps))
+	
+	C.metal_add_rmsnorm_f32(b.queue, b.addRMSNormPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(residual.Addr()), C.uint64_t(residual.Offset()), unsafe.Pointer(weight.Addr()), C.uint64_t(weight.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(rows), C.int(cols), C.float(eps))
 }
 
 // RoPE applies rotary position encoding.
 // ropeDim: dimensions to rotate (0 = full headDim). For partial RoPE like Phi-2.
 // ropeNeox: true = NEOX-style (split pairs), false = LLaMA-style (interleaved pairs)
 func (b *Backend) RoPE(q, k tensor.DevicePtr, headDim, numHeads, numKVHeads, seqLen, startPos, ropeDim int, theta float32, ropeNeox bool) {
-	if q.Offset() != 0 || k.Offset() != 0 {
-		b.RoPEOffset(q, k, headDim, numHeads, numKVHeads, seqLen, startPos, ropeDim, theta, ropeNeox)
-		return
-	}
+	
 	b.profiler.RecordDispatch("RoPE")
 	// If ropeDim is 0 or equals headDim, rotate all dimensions
 	effectiveRopeDim := ropeDim
@@ -1451,10 +1251,7 @@ func (b *Backend) RoPE(q, k tensor.DevicePtr, headDim, numHeads, numKVHeads, seq
 	if ropeNeox {
 		neoxFlag = 1
 	}
-	C.metal_rope_gqa_f32(b.queue, b.ropeGQAPipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		C.int(seqLen), C.int(numHeads), C.int(numKVHeads), C.int(headDim),
-		C.int(startPos), C.int(effectiveRopeDim), C.float(theta), C.int(neoxFlag))
+	C.metal_rope_gqa_f32(b.queue, b.ropeGQAPipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()), C.int(seqLen), C.int(numHeads), C.int(numKVHeads), C.int(headDim), C.int(startPos), C.int(effectiveRopeDim), C.float(theta), C.int(neoxFlag))
 }
 
 // RoPEF16 applies rotary position encoding with FP16 inputs/outputs.
@@ -1474,10 +1271,7 @@ func (b *Backend) RoPEF16(q, k tensor.DevicePtr, headDim, numHeads, numKVHeads, 
 	if ropeNeox {
 		neoxFlag = 1
 	}
-	C.metal_rope_gqa_f16(b.queue, b.ropeGQAF16Pipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		C.int(seqLen), C.int(numHeads), C.int(numKVHeads), C.int(headDim),
-		C.int(startPos), C.int(effectiveRopeDim), C.float(theta), C.int(neoxFlag))
+	C.metal_rope_gqa_f16(b.queue, b.ropeGQAF16Pipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()), C.int(seqLen), C.int(numHeads), C.int(numKVHeads), C.int(headDim), C.int(startPos), C.int(effectiveRopeDim), C.float(theta), C.int(neoxFlag))
 }
 
 // RoPEWithFreqs applies rotary position encoding using pre-computed per-dimension
@@ -1492,170 +1286,39 @@ func (b *Backend) RoPEWithFreqs(q, k, freqs tensor.DevicePtr, headDim, numHeads,
 	if ropeNeox {
 		neoxFlag = 1
 	}
-	C.metal_rope_gqa_scaled_f32(b.queue, b.ropeGQAScaledPipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()), unsafe.Pointer(freqs.Addr()),
-		C.int(seqLen), C.int(numHeads), C.int(numKVHeads), C.int(headDim),
-		C.int(startPos), C.int(neoxFlag))
+	C.metal_rope_gqa_scaled_f32(b.queue, b.ropeGQAScaledPipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()), unsafe.Pointer(freqs.Addr()), C.uint64_t(freqs.Offset()), C.int(seqLen), C.int(numHeads), C.int(numKVHeads), C.int(headDim), C.int(startPos), C.int(neoxFlag))
 }
 
 // Softmax applies softmax row-wise.
 func (b *Backend) Softmax(x, out tensor.DevicePtr, rows, cols int) {
 	b.profiler.RecordDispatch("Softmax")
-	C.metal_softmax_f32(b.queue, b.softmaxPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(rows), C.int(cols))
+	C.metal_softmax_f32(b.queue, b.softmaxPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(rows), C.int(cols))
 }
 
 // SiLU applies the SiLU activation function.
 func (b *Backend) SiLU(x, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("SiLU")
-	C.metal_silu_f32(b.queue, b.siluPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	C.metal_silu_f32(b.queue, b.siluPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // SiLUMul performs fused silu(gate) * up operation.
 func (b *Backend) SiLUMul(gate, up, out tensor.DevicePtr, n int) {
-	if gate.Offset() != 0 || up.Offset() != 0 || out.Offset() != 0 {
-		b.SiLUMulOffset(gate, up, out, n)
-		return
-	}
+	
 	b.profiler.RecordDispatch("SiLUMul")
-	C.metal_silu_mul_f32(b.queue, b.siluMulPipeline,
-		unsafe.Pointer(gate.Addr()), unsafe.Pointer(up.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	C.metal_silu_mul_f32(b.queue, b.siluMulPipeline, unsafe.Pointer(gate.Addr()), C.uint64_t(gate.Offset()), unsafe.Pointer(up.Addr()), C.uint64_t(up.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // Add performs element-wise addition.
 func (b *Backend) Add(a, bIn, out tensor.DevicePtr, n int) {
-	if a.Offset() != 0 || bIn.Offset() != 0 || out.Offset() != 0 {
-		b.AddOffset(a, bIn, out, n)
-		return
-	}
+	
 	b.profiler.RecordDispatch("Add")
-	C.metal_add_f32(b.queue, b.addPipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bIn.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
-}
-
-// AddOffset performs element-wise addition using offset-aware dispatch.
-// This allows operating on sub-regions of a shared MTLBuffer (scratch allocation).
-func (b *Backend) AddOffset(a, bIn, out tensor.DevicePtr, n int) {
-	b.profiler.RecordDispatch("Add")
-	C.metal_add_f32_offset(b.queue, b.addPipeline,
-		unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
-		unsafe.Pointer(bIn.Addr()), C.uint64_t(bIn.Offset()),
-		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
-}
-
-// RMSNormOffset performs RMS normalization using offset-aware dispatch.
-func (b *Backend) RMSNormOffset(x, weight, out tensor.DevicePtr, rows, cols int, eps float32) {
-	b.profiler.RecordDispatch("RMSNorm")
-	C.metal_rmsnorm_f32_offset(b.queue, b.rmsnormPipeline,
-		unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()),
-		unsafe.Pointer(weight.Addr()), C.uint64_t(weight.Offset()),
-		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-		C.int(rows), C.int(cols), C.float(eps))
-}
-
-// SiLUMulOffset performs fused silu(gate) * up using offset-aware dispatch.
-func (b *Backend) SiLUMulOffset(gate, up, out tensor.DevicePtr, n int) {
-	b.profiler.RecordDispatch("SiLUMul")
-	C.metal_silu_mul_f32_offset(b.queue, b.siluMulPipeline,
-		unsafe.Pointer(gate.Addr()), C.uint64_t(gate.Offset()),
-		unsafe.Pointer(up.Addr()), C.uint64_t(up.Offset()),
-		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
-}
-
-// MatMulQ4_0Offset performs Q4_0 quantized matmul with offset-aware dispatch.
-// A and out use offsets (scratch-allocated), bMat (weights) always at offset 0.
-func (b *Backend) MatMulQ4_0Offset(a, bMat, out tensor.DevicePtr, m, n, k int) {
-	b.profiler.RecordDispatch("MatMulQ4_0")
-	if m == 1 {
-		if k%32 != 0 && b.matvecQ4Pipeline != nil {
-			C.metal_matvec_q4_0_transposed_f32_offset(b.queue, b.matvecQ4Pipeline,
-				unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
-				unsafe.Pointer(bMat.Addr()),
-				unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-				C.int(n), C.int(k))
-			return
-		}
-		// v2: llama.cpp-matched (64 threads, NR0=4, fused nibble-masking)
-		C.metal_matvec_q4_0_v2_f32_offset(b.queue, b.matvecQ4V2Pipeline,
-			unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
-			unsafe.Pointer(bMat.Addr()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-			C.int(n), C.int(k))
-	} else if m >= 8 && b.matmulQ4SimdgroupPipeline != nil {
-		// V1-blocked: 32×64×64 tiles, 8 SG, blocked 8×8 shared memory layout
-		C.metal_matmul_q4_0_simdgroup_f32_offset(b.queue, b.matmulQ4SimdgroupPipeline,
-			unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
-			unsafe.Pointer(bMat.Addr()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-			C.int(m), C.int(n), C.int(k))
-	} else {
-		C.metal_matmul_q4_0_batched_f32_offset(b.queue, b.matmulQ4BatchedPipeline,
-			unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
-			unsafe.Pointer(bMat.Addr()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-			C.int(m), C.int(n), C.int(k))
-	}
-}
-
-// RoPEOffset applies rotary position encoding with offset-aware dispatch.
-// Q and K use offsets (scratch-allocated activations).
-func (b *Backend) RoPEOffset(q, k tensor.DevicePtr, headDim, numHeads, numKVHeads, seqLen, startPos, ropeDim int, theta float32, ropeNeox bool) {
-	b.profiler.RecordDispatch("RoPE")
-	effectiveRopeDim := ropeDim
-	if effectiveRopeDim == 0 {
-		effectiveRopeDim = headDim
-	}
-	neoxFlag := 0
-	if ropeNeox {
-		neoxFlag = 1
-	}
-	C.metal_rope_gqa_f32_offset(b.queue, b.ropeGQAPipeline,
-		unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
-		unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
-		C.int(seqLen), C.int(numHeads), C.int(numKVHeads), C.int(headDim),
-		C.int(startPos), C.int(effectiveRopeDim), C.float(theta), C.int(neoxFlag))
-}
-
-// SDPAOffset performs SDPA with offset-aware dispatch.
-// Q and out use offsets (scratch-allocated), K/V (KV cache) at offset 0.
-func (b *Backend) SDPAOffset(q, k, v, out tensor.DevicePtr, kvLen, numQHeads, numKVHeads, headDim int, scale float32, kvHeadStride int) {
-	b.profiler.RecordDispatch("SDPA")
-	// Prefer Flash F32 v2 (split-KV online softmax, O(headDim) shared mem)
-	// over old Flash F32 (materializes weights[kvLen], O(kvLen) shared mem)
-	if b.sdpaFlashDecodeF32V2Pipeline != nil && headDim%32 == 0 {
-		C.metal_sdpa_flash_decode_f32_v2_offset(b.queue, b.sdpaFlashDecodeF32V2Pipeline,
-			unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
-			unsafe.Pointer(k.Addr()), unsafe.Pointer(v.Addr()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-			C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-			C.float(scale), C.int(kvHeadStride))
-		return
-	}
-	useFlash := b.sdpaFlashDecodePipeline != nil && kvLen >= 16
-	if useFlash {
-		C.metal_sdpa_flash_decode_f32_offset(b.queue, b.sdpaFlashDecodePipeline,
-			unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
-			unsafe.Pointer(k.Addr()), unsafe.Pointer(v.Addr()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-			C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-			C.float(scale), C.int(kvHeadStride))
-	} else {
-		C.metal_sdpa_decode_f32_offset(b.queue, b.sdpaDecodePipeline,
-			unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
-			unsafe.Pointer(k.Addr()), unsafe.Pointer(v.Addr()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
-			C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-			C.float(scale), C.int(kvHeadStride))
-	}
+	C.metal_add_f32(b.queue, b.addPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bIn.Addr()), C.uint64_t(bIn.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // Mul performs element-wise multiplication.
 func (b *Backend) Mul(a, bIn, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("Mul")
-	C.metal_mul_f32(b.queue, b.mulPipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bIn.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	C.metal_mul_f32(b.queue, b.mulPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bIn.Addr()), C.uint64_t(bIn.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // Argmax returns the index of the maximum value in the input tensor.
@@ -1667,13 +1330,12 @@ func (b *Backend) Argmax(input tensor.DevicePtr, n int) int {
 	defer C.metal_release(resultBuf)
 
 	// Run argmax kernel
-	C.metal_argmax_f32(b.queue, b.argmaxPipeline,
-		unsafe.Pointer(input.Addr()), resultBuf, C.int(n))
+	C.metal_argmax_f32(b.queue, b.argmaxPipeline, unsafe.Pointer(input.Addr()), C.uint64_t(input.Offset()), resultBuf, 0, C.int(n))
 
 	// Sync and read result
 	C.metal_sync(b.queue)
 	var result int32
-	C.metal_copy_from_buffer(unsafe.Pointer(&result), resultBuf, 4)
+	C.metal_copy_from_buffer(unsafe.Pointer(&result), resultBuf, 0, 4)
 
 	return int(result)
 }
@@ -1685,16 +1347,14 @@ func (b *Backend) Argmax(input tensor.DevicePtr, n int) int {
 // ReLUInplace performs in-place ReLU: x = max(0, x)
 func (b *Backend) ReLUInplace(x tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("ReLU")
-	C.metal_relu_inplace_f32(b.queue, b.reluInplacePipeline,
-		unsafe.Pointer(x.Addr()), C.int(n))
+	C.metal_relu_inplace_f32(b.queue, b.reluInplacePipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), C.int(n))
 }
 
 // ReLUBackward performs ReLU backward: dx = dx * (x > 0)
 // x is the pre-ReLU input, dx is the gradient (modified in-place)
 func (b *Backend) ReLUBackward(x, dx tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("ReLU")
-	C.metal_relu_backward_f32(b.queue, b.reluBackwardPipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(dx.Addr()), C.int(n))
+	C.metal_relu_backward_f32(b.queue, b.reluBackwardPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(dx.Addr()), C.uint64_t(dx.Offset()), C.int(n))
 }
 
 // SiLUInplace performs in-place SiLU: x = x * sigmoid(x)
@@ -1737,65 +1397,55 @@ func (b *Backend) SiLUBackward(x, dx tensor.DevicePtr, n int) {
 // Used for computing weight gradients dFC1 and dFC2
 func (b *Backend) BatchedOuterProduct(a, bIn, out tensor.DevicePtr, batch, M, N int) {
 	b.profiler.RecordDispatch("BatchedOuterProduct")
-	C.metal_batched_outer_product_f32(b.queue, b.batchedOuterProductPipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bIn.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(batch), C.int(M), C.int(N))
+	C.metal_batched_outer_product_f32(b.queue, b.batchedOuterProductPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bIn.Addr()), C.uint64_t(bIn.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(batch), C.int(M), C.int(N))
 }
 
 // SGDUpdate performs w = w*(1-lr*wd) - lr*grad (SGD with weight decay)
 func (b *Backend) SGDUpdate(w, grad tensor.DevicePtr, lr, weightDecay float32, n int) {
 	b.profiler.RecordDispatch("SGDUpdate")
-	C.metal_sgd_update_f32(b.queue, b.sgdUpdatePipeline,
-		unsafe.Pointer(w.Addr()), unsafe.Pointer(grad.Addr()), C.float(lr), C.float(weightDecay), C.int(n))
+	C.metal_sgd_update_f32(b.queue, b.sgdUpdatePipeline, unsafe.Pointer(w.Addr()), C.uint64_t(w.Offset()), unsafe.Pointer(grad.Addr()), C.uint64_t(grad.Offset()), C.float(lr), C.float(weightDecay), C.int(n))
 }
 
 // Zero sets all elements to zero
 func (b *Backend) Zero(x tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("Zero")
-	C.metal_zero_f32(b.queue, b.zeroPipeline,
-		unsafe.Pointer(x.Addr()), C.int(n))
+	C.metal_zero_f32(b.queue, b.zeroPipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), C.int(n))
 }
 
 // Embedding performs embedding lookup.
 // ids should be int32 values in an MTLBuffer on device
 func (b *Backend) Embedding(ids tensor.DevicePtr, numTokens int, table, out tensor.DevicePtr, vocabSize, dim int) {
 	b.profiler.RecordDispatch("Embedding")
-	C.metal_embedding_f32(b.queue,
-		unsafe.Pointer(ids.Addr()), unsafe.Pointer(table.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(numTokens), C.int(vocabSize), C.int(dim))
+	C.metal_embedding_f32(b.queue, unsafe.Pointer(ids.Addr()), C.uint64_t(ids.Offset()), unsafe.Pointer(table.Addr()), C.uint64_t(table.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(numTokens), C.int(vocabSize), C.int(dim))
 }
 
 // SDPA performs scaled dot-product attention for decode (single query token).
 // Uses Flash Decoding for longer sequences, naive for short ones.
 func (b *Backend) SDPA(q, k, v, out tensor.DevicePtr, kvLen, numQHeads, numKVHeads, headDim int, scale float32, kvHeadStride int) {
-	if q.Offset() != 0 || out.Offset() != 0 {
-		b.SDPAOffset(q, k, v, out, kvLen, numQHeads, numKVHeads, headDim, scale, kvHeadStride)
-		return
-	}
 	b.profiler.RecordDispatch("SDPA")
 	// Prefer Flash F32 v2 (split-KV online softmax, O(headDim) shared mem)
 	// over old Flash F32 (materializes weights[kvLen], O(kvLen) shared mem)
 	if b.sdpaFlashDecodeF32V2Pipeline != nil && headDim%32 == 0 {
-		C.metal_sdpa_flash_decode_f32_v2(b.queue, b.sdpaFlashDecodeF32V2Pipeline,
-			unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-			unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
-			C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-			C.float(scale), C.int(kvHeadStride))
+		C.metal_sdpa_flash_decode_f32_v2(b.queue, b.sdpaFlashDecodeF32V2Pipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()), unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), C.int(kvHeadStride))
 		return
 	}
 	// Fallback to old Flash or naive SDPA
 	useFlash := b.sdpaFlashDecodePipeline != nil && kvLen >= 16
 	if useFlash {
 		C.metal_sdpa_flash_decode_f32(b.queue, b.sdpaFlashDecodePipeline,
-			unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-			unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+			unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+			unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+			unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 			C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 			C.float(scale), C.int(kvHeadStride))
 	} else {
 		// Use naive SDPA for short sequences
 		C.metal_sdpa_decode_f32(b.queue, b.sdpaDecodePipeline,
-			unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-			unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+			unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+			unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+			unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 			C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 			C.float(scale), C.int(kvHeadStride))
 	}
@@ -1812,8 +1462,10 @@ func (b *Backend) SDPAPrefill(q, k, v, out tensor.DevicePtr, seqLen, numQHeads, 
 		// FA2 v2: single-pass, tiled Q, ~11x faster at seq128+ (crossover at ~48 tokens)
 		if b.flashAttention2V2Pipeline != nil && seqLen >= 48 && os.Getenv("VEXEL_FA2_V1") != "1" {
 			C.metal_flash_attention_2_v2_f32(b.queue, b.flashAttention2V2Pipeline,
-				unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-				unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+				unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+				unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+				unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+				unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 				C.int(seqLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 				C.float(scale))
 			return
@@ -1821,16 +1473,20 @@ func (b *Backend) SDPAPrefill(q, k, v, out tensor.DevicePtr, seqLen, numQHeads, 
 		// FA2 v1: two-pass, per-Q-position TGs, better for short sequences (16-47)
 		if b.flashAttention2Pipeline != nil {
 			C.metal_flash_attention_2_f32(b.queue, b.flashAttention2Pipeline,
-				unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-				unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+				unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+				unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+				unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+				unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 				C.int(seqLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 				C.float(scale))
 			return
 		}
 	}
 	C.metal_sdpa_prefill_f32(b.queue, b.sdpaPrefillPipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+		unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+		unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(seqLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 		C.float(scale))
 }
@@ -1840,8 +1496,10 @@ func (b *Backend) SDPAPrefill(q, k, v, out tensor.DevicePtr, seqLen, numQHeads, 
 func (b *Backend) SDPAPrefillStandard(q, k, v, out tensor.DevicePtr, seqLen, numQHeads, numKVHeads, headDim int, scale float32) {
 	b.profiler.RecordDispatch("SDPAPrefill")
 	C.metal_sdpa_prefill_f32(b.queue, b.sdpaPrefillPipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+		unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+		unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(seqLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 		C.float(scale))
 }
@@ -1851,8 +1509,10 @@ func (b *Backend) SDPAPrefillStandard(q, k, v, out tensor.DevicePtr, seqLen, num
 func (b *Backend) SDPAPrefillFA2V1(q, k, v, out tensor.DevicePtr, seqLen, numQHeads, numKVHeads, headDim int, scale float32) {
 	b.profiler.RecordDispatch("SDPAPrefillFA2V1")
 	C.metal_flash_attention_2_f32(b.queue, b.flashAttention2Pipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+		unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+		unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(seqLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 		C.float(scale))
 }
@@ -1862,8 +1522,10 @@ func (b *Backend) SDPAPrefillFA2V1(q, k, v, out tensor.DevicePtr, seqLen, numQHe
 func (b *Backend) SDPAPrefillFA2V2(q, k, v, out tensor.DevicePtr, seqLen, numQHeads, numKVHeads, headDim int, scale float32) {
 	b.profiler.RecordDispatch("SDPAPrefillFA2V2")
 	C.metal_flash_attention_2_v2_f32(b.queue, b.flashAttention2V2Pipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+		unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+		unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(seqLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 		C.float(scale))
 }
@@ -1873,22 +1535,14 @@ func (b *Backend) SDPAPrefillFA2V2(q, k, v, out tensor.DevicePtr, seqLen, numQHe
 // When softcap=0, behaves identically to regular SDPA.
 func (b *Backend) SDPASoftCap(q, k, v, out tensor.DevicePtr, kvLen, numQHeads, numKVHeads, headDim int, scale, softcap float32, kvHeadStride int) {
 	b.profiler.RecordDispatch("SDPASoftCap")
-	C.metal_sdpa_softcap_decode_f32(b.queue, b.sdpaSoftCapDecodePipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-		C.float(scale), C.int(kvHeadStride), C.float(softcap))
+	C.metal_sdpa_softcap_decode_f32(b.queue, b.sdpaSoftCapDecodePipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()), unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), C.int(kvHeadStride), C.float(softcap))
 }
 
 // SDPAPrefillSoftCap performs prefill SDPA with logit soft-capping and causal masking.
 // Used by Gemma 2 during the prefill phase.
 func (b *Backend) SDPAPrefillSoftCap(q, k, v, out tensor.DevicePtr, seqLen, numQHeads, numKVHeads, headDim int, scale, softcap float32) {
 	b.profiler.RecordDispatch("SDPAPrefillSoftCap")
-	C.metal_sdpa_softcap_prefill_f32(b.queue, b.sdpaSoftCapPrefillPipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(seqLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-		C.float(scale), C.float(softcap))
+	C.metal_sdpa_softcap_prefill_f32(b.queue, b.sdpaSoftCapPrefillPipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()), unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(seqLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), C.float(softcap))
 }
 
 // FlashAttention2 performs optimized SDPA with K/V tiling in shared memory.
@@ -1896,8 +1550,10 @@ func (b *Backend) SDPAPrefillSoftCap(q, k, v, out tensor.DevicePtr, seqLen, numQ
 func (b *Backend) FlashAttention2(q, k, v, out tensor.DevicePtr, seqLen, numQHeads, numKVHeads, headDim int, scale float32) {
 	b.profiler.RecordDispatch("FlashAttention2")
 	C.metal_flash_attention_2_f32(b.queue, b.flashAttention2Pipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+		unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+		unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(seqLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 		C.float(scale))
 }
@@ -1908,8 +1564,10 @@ func (b *Backend) FlashAttention2(q, k, v, out tensor.DevicePtr, seqLen, numQHea
 func (b *Backend) SDPAPrefillF16(q, k, v, out tensor.DevicePtr, seqLen, numQHeads, numKVHeads, headDim int, scale float32) {
 	b.profiler.RecordDispatch("SDPAPrefill")
 	C.metal_flash_attention_2_f16(b.queue, b.flashAttention2F16Pipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+		unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+		unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(seqLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 		C.float(scale))
 }
@@ -1922,29 +1580,25 @@ func (b *Backend) SDPAPrefillF16(q, k, v, out tensor.DevicePtr, seqLen, numQHead
 // AddF16 performs element-wise addition on FP16 data.
 func (b *Backend) AddF16(a, bIn, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("Add")
-	C.metal_add_f16(b.queue, b.addF16Pipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bIn.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	C.metal_add_f16(b.queue, b.addF16Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bIn.Addr()), C.uint64_t(bIn.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // MulF16 performs element-wise multiplication on FP16 data.
 func (b *Backend) MulF16(a, bIn, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("Mul")
-	C.metal_mul_f16(b.queue, b.mulF16Pipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bIn.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	C.metal_mul_f16(b.queue, b.mulF16Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bIn.Addr()), C.uint64_t(bIn.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // SiLUF16 applies the SiLU activation function on FP16 data.
 func (b *Backend) SiLUF16(x, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("SiLU")
-	C.metal_silu_f16(b.queue, b.siluF16Pipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	C.metal_silu_f16(b.queue, b.siluF16Pipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // SiLUMulF16 performs fused silu(gate) * up operation on FP16 data.
 func (b *Backend) SiLUMulF16(gate, up, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("SiLUMul")
-	C.metal_silu_mul_f16(b.queue, b.siluMulF16Pipeline,
-		unsafe.Pointer(gate.Addr()), unsafe.Pointer(up.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	C.metal_silu_mul_f16(b.queue, b.siluMulF16Pipeline, unsafe.Pointer(gate.Addr()), C.uint64_t(gate.Offset()), unsafe.Pointer(up.Addr()), C.uint64_t(up.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // SiLUMulF32ToF16 performs fused silu(gate) * up with FP32 input and FP16 output.
@@ -1952,17 +1606,14 @@ func (b *Backend) SiLUMulF16(gate, up, out tensor.DevicePtr, n int) {
 // Used in the unfused MLP pipeline to produce FP16 intermediate for f16in W2 kernel.
 func (b *Backend) SiLUMulF32ToF16(gate, up, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("SiLUMul")
-	C.metal_silu_mul_f32_to_f16(b.queue, b.siluMulF32ToF16Pipeline,
-		unsafe.Pointer(gate.Addr()), unsafe.Pointer(up.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	C.metal_silu_mul_f32_to_f16(b.queue, b.siluMulF32ToF16Pipeline, unsafe.Pointer(gate.Addr()), C.uint64_t(gate.Offset()), unsafe.Pointer(up.Addr()), C.uint64_t(up.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // RMSNormF16 performs RMS normalization with FP16 input/output.
 // x: [rows, cols] in FP16, weight: [cols] in FP32, out: [rows, cols] in FP16
 func (b *Backend) RMSNormF16(x, weight, out tensor.DevicePtr, rows, cols int, eps float32) {
 	b.profiler.RecordDispatch("RMSNorm")
-	C.metal_rmsnorm_f16(b.queue, b.rmsnormF16Pipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(weight.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(rows), C.int(cols), C.float(eps))
+	C.metal_rmsnorm_f16(b.queue, b.rmsnormF16Pipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(weight.Addr()), C.uint64_t(weight.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(rows), C.int(cols), C.float(eps))
 }
 
 // RMSNormF32ToF16 performs RMS normalization with FP32 input and FP16 output.
@@ -1970,9 +1621,7 @@ func (b *Backend) RMSNormF16(x, weight, out tensor.DevicePtr, rows, cols int, ep
 // Used in the unfused MLP pipeline to produce FP16 activations for f16in matvec kernels.
 func (b *Backend) RMSNormF32ToF16(x, weight, out tensor.DevicePtr, rows, cols int, eps float32) {
 	b.profiler.RecordDispatch("RMSNorm")
-	C.metal_rmsnorm_f32_to_f16(b.queue, b.rmsnormF32ToF16Pipeline,
-		unsafe.Pointer(x.Addr()), unsafe.Pointer(weight.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(rows), C.int(cols), C.float(eps))
+	C.metal_rmsnorm_f32_to_f16(b.queue, b.rmsnormF32ToF16Pipeline, unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()), unsafe.Pointer(weight.Addr()), C.uint64_t(weight.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(rows), C.int(cols), C.float(eps))
 }
 
 // MatMulQ4_0_F16 performs C = A @ B^T where A is FP16, B is Q4_0, C is FP16.
@@ -1981,7 +1630,7 @@ func (b *Backend) RMSNormF32ToF16(x, weight, out tensor.DevicePtr, rows, cols in
 func (b *Backend) MatMulQ4_0_F16(a, bMat, out tensor.DevicePtr, n, k int) {
 	b.profiler.RecordDispatch("MatMulQ4_0")
 	C.metal_matvec_q4_0_f16(b.queue, b.matvecQ4F16Pipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(n), C.int(k))
 }
 
@@ -2025,31 +1674,24 @@ func (b *Backend) SDPAF16(q, k, v, out tensor.DevicePtr, kvLen, numQHeads, numKV
 
 		// No external Zero dispatch needed — NWG kernel self-resets counters after merge.
 
-		C.metal_sdpa_flash_decode_f16_nwg(b.queue, b.sdpaFlashDecodeF16NWGPipeline,
-			unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-			unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
-			b.nwgPartialsBuf, b.nwgCountersBuf,
-			C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-			C.float(scale), C.int(kvHeadStride))
+		C.metal_sdpa_flash_decode_f16_nwg(b.queue, b.sdpaFlashDecodeF16NWGPipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()), unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), b.nwgPartialsBuf, 0, b.nwgCountersBuf, 0, C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), C.int(kvHeadStride))
 		return
 	}
 
 	// Prefer chunk-based v3 kernel (1.15-1.9x faster than v1 across all context lengths).
 	// Uses separated Q·K/V phases within C=32-position chunks for higher ILP.
 	if b.sdpaFlashDecodeF16V3Pipeline != nil && headDim%32 == 0 {
-		C.metal_sdpa_flash_decode_f16_v3(b.queue, b.sdpaFlashDecodeF16V3Pipeline,
-			unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-			unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
-			C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-			C.float(scale), C.int(kvHeadStride))
+		C.metal_sdpa_flash_decode_f16_v3(b.queue, b.sdpaFlashDecodeF16V3Pipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()), unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), C.int(kvHeadStride))
 		return
 	}
 
 	// Fallback: v1 Flash Attention split-KV kernel (online softmax, O(headDim) shared mem).
 	if b.sdpaFlashDecodeF16Pipeline != nil && headDim%32 == 0 {
 		C.metal_sdpa_flash_decode_f16(b.queue, b.sdpaFlashDecodeF16Pipeline,
-			unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-			unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+			unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+			unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+			unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 			C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 			C.float(scale), C.int(kvHeadStride))
 		return
@@ -2058,16 +1700,20 @@ func (b *Backend) SDPAF16(q, k, v, out tensor.DevicePtr, kvLen, numQHeads, numKV
 	// Fallback: vectorized kernel for non-power-of-32 headDim
 	if b.sdpaDecodeF16VecPipeline != nil && headDim%4 == 0 {
 		C.metal_sdpa_decode_f16(b.queue, b.sdpaDecodeF16VecPipeline,
-			unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-			unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+		unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+		unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 			C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 			C.float(scale), C.int(kvHeadStride))
 		return
 	}
 
 	C.metal_sdpa_decode_f16(b.queue, b.sdpaDecodeF16Pipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+		unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+		unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 		C.float(scale), C.int(kvHeadStride))
 }
@@ -2077,11 +1723,7 @@ func (b *Backend) SDPAF16(q, k, v, out tensor.DevicePtr, kvLen, numQHeads, numKV
 // Same buffer layout as SDPAF16 — drop-in replacement for A/B testing.
 func (b *Backend) SDPAF16V3(q, k, v, out tensor.DevicePtr, kvLen, numQHeads, numKVHeads, headDim int, scale float32, kvHeadStride int) {
 	b.profiler.RecordDispatch("SDPA")
-	C.metal_sdpa_flash_decode_f16_v3(b.queue, b.sdpaFlashDecodeF16V3Pipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-		C.float(scale), C.int(kvHeadStride))
+	C.metal_sdpa_flash_decode_f16_v3(b.queue, b.sdpaFlashDecodeF16V3Pipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()), unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), C.int(kvHeadStride))
 }
 
 // SDPAF16NWG performs multi-threadgroup SDPA with FP16 KV cache.
@@ -2091,12 +1733,7 @@ func (b *Backend) SDPAF16V3(q, k, v, out tensor.DevicePtr, kvLen, numQHeads, num
 //   - counters buffer: numQHeads * 4 bytes (zeroed before each call)
 func (b *Backend) SDPAF16NWG(q, k, v, out, partials, counters tensor.DevicePtr, kvLen, numQHeads, numKVHeads, headDim int, scale float32, kvHeadStride int) {
 	b.profiler.RecordDispatch("SDPA")
-	C.metal_sdpa_flash_decode_f16_nwg(b.queue, b.sdpaFlashDecodeF16NWGPipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
-		unsafe.Pointer(partials.Addr()), unsafe.Pointer(counters.Addr()),
-		C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-		C.float(scale), C.int(kvHeadStride))
+	C.metal_sdpa_flash_decode_f16_nwg(b.queue, b.sdpaFlashDecodeF16NWGPipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()), unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), unsafe.Pointer(partials.Addr()), C.uint64_t(partials.Offset()), unsafe.Pointer(counters.Addr()), C.uint64_t(counters.Offset()), C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), C.int(kvHeadStride))
 }
 
 // SDPAF16Tiled performs tiled split-K SDPA with FP16 KV cache for better GPU
@@ -2105,53 +1742,30 @@ func (b *Backend) SDPAF16NWG(q, k, v, out, partials, counters tensor.DevicePtr, 
 //   numQHeads * numTiles * (2 + headDim) * 4 bytes  where numTiles = ceil(kvLen/64)
 func (b *Backend) SDPAF16Tiled(q, k, v, out, partials tensor.DevicePtr, kvLen, numQHeads, numKVHeads, headDim int, scale float32, kvHeadStride int) {
 	b.profiler.RecordDispatch("SDPA")
-	C.metal_sdpa_flash_decode_f16_tiled(b.queue,
-		b.sdpaFlashDecodeF16TiledPipeline,
-		b.sdpaFlashDecodeF16MergePipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
-		unsafe.Pointer(partials.Addr()),
-		C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-		C.float(scale), C.int(kvHeadStride))
+	C.metal_sdpa_flash_decode_f16_tiled(b.queue, b.sdpaFlashDecodeF16TiledPipeline, b.sdpaFlashDecodeF16MergePipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()), unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), unsafe.Pointer(partials.Addr()), C.uint64_t(partials.Offset()), C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), C.int(kvHeadStride))
 }
 
 // ConvertF32ToF16 converts FP32 data to FP16.
 // in: [n] in FP32, out: [n] in FP16 (out buffer must be n*2 bytes)
-// Auto-detects scratch-allocated buffers and uses offset-aware dispatch.
 func (b *Backend) ConvertF32ToF16(in, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("Convert")
-	if in.Offset() != 0 || out.Offset() != 0 {
-		C.metal_convert_f32_to_f16_offset(b.queue, b.convertF32ToF16Pipeline,
-			unsafe.Pointer(in.Addr()), C.uint64_t(in.Offset()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
-		return
-	}
-	C.metal_convert_f32_to_f16(b.queue, b.convertF32ToF16Pipeline,
-		unsafe.Pointer(in.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	
+	C.metal_convert_f32_to_f16(b.queue, b.convertF32ToF16Pipeline, unsafe.Pointer(in.Addr()), C.uint64_t(in.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // ConvertF16ToF32 converts FP16 data to FP32.
 // in: [n] in FP16, out: [n] in FP32 (out buffer must be n*4 bytes)
-// Auto-detects scratch-allocated buffers and uses offset-aware dispatch.
 func (b *Backend) ConvertF16ToF32(in, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("Convert")
-	if in.Offset() != 0 || out.Offset() != 0 {
-		C.metal_convert_f16_to_f32_offset(b.queue, b.convertF16ToF32Pipeline,
-			unsafe.Pointer(in.Addr()), C.uint64_t(in.Offset()),
-			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
-		return
-	}
-	C.metal_convert_f16_to_f32(b.queue, b.convertF16ToF32Pipeline,
-		unsafe.Pointer(in.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	
+	C.metal_convert_f16_to_f32(b.queue, b.convertF16ToF32Pipeline, unsafe.Pointer(in.Addr()), C.uint64_t(in.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // ScatterKVF16 transposes KV data from [newTokens, numKVHeads, headDim] to [numKVHeads, maxSeqLen, headDim].
 // This is used to efficiently populate the head-major KV cache layout in a single kernel dispatch.
 func (b *Backend) ScatterKVF16(src, dst tensor.DevicePtr, newTokens, numKVHeads, headDim, maxSeqLen, seqPos int) {
 	b.profiler.RecordDispatch("ScatterKV")
-	C.metal_scatter_kv_f16(b.queue, b.scatterKVF16Pipeline,
-		unsafe.Pointer(src.Addr()), unsafe.Pointer(dst.Addr()),
-		C.int(newTokens), C.int(numKVHeads), C.int(headDim), C.int(maxSeqLen), C.int(seqPos))
+	C.metal_scatter_kv_f16(b.queue, b.scatterKVF16Pipeline, unsafe.Pointer(src.Addr()), C.uint64_t(src.Offset()), unsafe.Pointer(dst.Addr()), C.uint64_t(dst.Offset()), C.int(newTokens), C.int(numKVHeads), C.int(headDim), C.int(maxSeqLen), C.int(seqPos))
 }
 
 // ScatterKVF16Fused scatters both K and V into their caches in a single dispatch.
@@ -2164,10 +1778,7 @@ func (b *Backend) ScatterKVF16Fused(srcK, dstK, srcV, dstV tensor.DevicePtr, new
 		b.ScatterKVF16(srcV, dstV, newTokens, numKVHeads, headDim, maxSeqLen, seqPos)
 		return
 	}
-	C.metal_scatter_kv_f16_fused(b.queue, b.scatterKVF16FusedPipeline,
-		unsafe.Pointer(srcK.Addr()), unsafe.Pointer(dstK.Addr()),
-		unsafe.Pointer(srcV.Addr()), unsafe.Pointer(dstV.Addr()),
-		C.int(newTokens), C.int(numKVHeads), C.int(headDim), C.int(maxSeqLen), C.int(seqPos))
+	C.metal_scatter_kv_f16_fused(b.queue, b.scatterKVF16FusedPipeline, unsafe.Pointer(srcK.Addr()), C.uint64_t(srcK.Offset()), unsafe.Pointer(dstK.Addr()), C.uint64_t(dstK.Offset()), unsafe.Pointer(srcV.Addr()), C.uint64_t(srcV.Offset()), unsafe.Pointer(dstV.Addr()), C.uint64_t(dstV.Offset()), C.int(newTokens), C.int(numKVHeads), C.int(headDim), C.int(maxSeqLen), C.int(seqPos))
 }
 
 // MatMulQ4_0_F16In performs Q4_0 matmul with FP16 input, FP32 output.
@@ -2178,7 +1789,9 @@ func (b *Backend) MatMulQ4_0_F16In(a, bMat, out tensor.DevicePtr, n, k int) {
 		panic("MatMulQ4_0_F16In called but pipeline unavailable")
 	}
 	C.metal_matvec_q4_0_v2_f16in_f32(b.queue, b.matvecQ4V2F16InPipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
+		unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(n), C.int(k))
 }
 
@@ -2190,7 +1803,9 @@ func (b *Backend) MatMulQ4_0_Add(a, bMat, out tensor.DevicePtr, n, k int) {
 		panic("MatMulQ4_0_Add called but pipeline unavailable")
 	}
 	C.metal_matvec_q4_0_v2_add_f32(b.queue, b.matvecQ4V2AddPipeline,
-		unsafe.Pointer(a.Addr()), unsafe.Pointer(bMat.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
+		unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(n), C.int(k))
 }
 
@@ -2203,12 +1818,7 @@ func (b *Backend) RoPEScatterKVF16(q, srcK, dstK, srcV, dstV tensor.DevicePtr,
 	if b.ropeScatterKVF16Pipeline == nil {
 		panic("RoPEScatterKVF16 called but pipeline unavailable")
 	}
-	C.metal_rope_scatter_kv_f16(b.queue, b.ropeScatterKVF16Pipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(srcK.Addr()), unsafe.Pointer(dstK.Addr()),
-		unsafe.Pointer(srcV.Addr()), unsafe.Pointer(dstV.Addr()),
-		C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-		C.int(startPos), C.int(ropeDim), C.float(theta),
-		C.int(maxSeqLen), C.int(seqPos))
+	C.metal_rope_scatter_kv_f16(b.queue, b.ropeScatterKVF16Pipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(srcK.Addr()), C.uint64_t(srcK.Offset()), unsafe.Pointer(dstK.Addr()), C.uint64_t(dstK.Offset()), unsafe.Pointer(srcV.Addr()), C.uint64_t(srcV.Offset()), unsafe.Pointer(dstV.Addr()), C.uint64_t(dstV.Offset()), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.int(startPos), C.int(ropeDim), C.float(theta), C.int(maxSeqLen), C.int(seqPos))
 }
 
 func (b *Backend) ScatterKVF32ToF16(src, dst tensor.DevicePtr, newTokens, numKVHeads, headDim, maxSeqLen, seqPos int) {
@@ -2217,25 +1827,16 @@ func (b *Backend) ScatterKVF32ToF16(src, dst tensor.DevicePtr, newTokens, numKVH
 		panic("ScatterKVF32ToF16 called but pipeline unavailable")
 	}
 	C.metal_scatter_kv_f32_to_f16(b.queue, b.scatterKVF32ToF16Pipeline,
-		unsafe.Pointer(src.Addr()), unsafe.Pointer(dst.Addr()),
+		unsafe.Pointer(src.Addr()), C.uint64_t(src.Offset()),
+		unsafe.Pointer(dst.Addr()), C.uint64_t(dst.Offset()),
 		C.int(newTokens), C.int(numKVHeads), C.int(headDim), C.int(maxSeqLen), C.int(seqPos))
 }
 
 
 func (b *Backend) ScatterKV(src, dst tensor.DevicePtr, newTokens, numKVHeads, headDim, maxSeqLen, seqPos int) {
 	b.profiler.RecordDispatch("ScatterKV")
-	if src.Offset() != 0 {
-		C.metal_scatter_kv_f32_offset(b.queue, b.scatterKVF32Pipeline,
-			unsafe.Pointer(src.Addr()), C.uint64_t(src.Offset()),
-			unsafe.Pointer(dst.Addr()),
-			C.int(newTokens), C.int(numKVHeads), C.int(headDim),
-			C.int(maxSeqLen), C.int(seqPos))
-		return
-	}
-	C.metal_scatter_kv_f32(b.queue, b.scatterKVF32Pipeline,
-		unsafe.Pointer(src.Addr()), unsafe.Pointer(dst.Addr()),
-		C.int(newTokens), C.int(numKVHeads), C.int(headDim),
-		C.int(maxSeqLen), C.int(seqPos))
+	
+	C.metal_scatter_kv_f32(b.queue, b.scatterKVF32Pipeline, unsafe.Pointer(src.Addr()), C.uint64_t(src.Offset()), unsafe.Pointer(dst.Addr()), C.uint64_t(dst.Offset()), C.int(newTokens), C.int(numKVHeads), C.int(headDim), C.int(maxSeqLen), C.int(seqPos))
 }
 
 
@@ -2250,8 +1851,7 @@ func (b *Backend) ScatterKV(src, dst tensor.DevicePtr, newTokens, numKVHeads, he
 // out: [n/32 * 34] bytes in Q8_0 format
 func (b *Backend) QuantizeF32ToQ8_0(in, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("Quantize")
-	C.metal_quantize_f32_to_q8_0(b.queue, b.quantizeF32ToQ8_0Pipeline,
-		unsafe.Pointer(in.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	C.metal_quantize_f32_to_q8_0(b.queue, b.quantizeF32ToQ8_0Pipeline, unsafe.Pointer(in.Addr()), C.uint64_t(in.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // DequantizeQ8_0ToF32 dequantizes Q8_0 data to FP32.
@@ -2259,8 +1859,7 @@ func (b *Backend) QuantizeF32ToQ8_0(in, out tensor.DevicePtr, n int) {
 // out: [n] in FP32
 func (b *Backend) DequantizeQ8_0ToF32(in, out tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("Dequantize")
-	C.metal_dequantize_q8_0_to_f32(b.queue, b.dequantizeQ8_0ToF32Pipeline,
-		unsafe.Pointer(in.Addr()), unsafe.Pointer(out.Addr()), C.int(n))
+	C.metal_dequantize_q8_0_to_f32(b.queue, b.dequantizeQ8_0ToF32Pipeline, unsafe.Pointer(in.Addr()), C.uint64_t(in.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n))
 }
 
 // SDPAQ8_0 performs scaled dot-product attention with Q8_0 KV cache.
@@ -2271,8 +1870,10 @@ func (b *Backend) DequantizeQ8_0ToF32(in, out tensor.DevicePtr, n int) {
 func (b *Backend) SDPAQ8_0(q, k, v, out tensor.DevicePtr, kvLen, numQHeads, numKVHeads, headDim int, scale float32) {
 	b.profiler.RecordDispatch("SDPA")
 	C.metal_sdpa_decode_q8_0(b.queue, b.sdpaDecodeQ8_0Pipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(k.Addr()),
-		unsafe.Pointer(v.Addr()), unsafe.Pointer(out.Addr()),
+		unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
+		unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
+		unsafe.Pointer(v.Addr()), C.uint64_t(v.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(kvLen), C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
 		C.float(scale))
 }
@@ -2289,10 +1890,7 @@ func (b *Backend) ReshapePagedKV(src, dstBase, pageTable, blockOffsets tensor.De
 		valFlag = 1
 	}
 
-	C.metal_reshape_paged_kv_f32(b.queue, b.reshapePagedKVPipeline,
-		unsafe.Pointer(src.Addr()), unsafe.Pointer(dstBase.Addr()),
-		unsafe.Pointer(pageTable.Addr()), unsafe.Pointer(blockOffsets.Addr()),
-		C.int(numTokens), C.int(numKVHeads), C.int(headDim), C.int(blockSize), C.int(valFlag))
+	C.metal_reshape_paged_kv_f32(b.queue, b.reshapePagedKVPipeline, unsafe.Pointer(src.Addr()), C.uint64_t(src.Offset()), unsafe.Pointer(dstBase.Addr()), C.uint64_t(dstBase.Offset()), unsafe.Pointer(pageTable.Addr()), C.uint64_t(pageTable.Offset()), unsafe.Pointer(blockOffsets.Addr()), C.uint64_t(blockOffsets.Offset()), C.int(numTokens), C.int(numKVHeads), C.int(headDim), C.int(blockSize), C.int(valFlag))
 }
 
 // SDPAPagedDecode performs scaled dot-product attention reading K/V from a paged block pool.
@@ -2303,12 +1901,7 @@ func (b *Backend) SDPAPagedDecode(q, kvPool, blockTable, out tensor.DevicePtr, n
 		panic("SDPAPagedDecode called but pipeline unavailable")
 	}
 
-	C.metal_sdpa_paged_decode_f32(b.queue, b.sdpaPagedDecodePipeline,
-		unsafe.Pointer(q.Addr()), unsafe.Pointer(kvPool.Addr()),
-		unsafe.Pointer(blockTable.Addr()), unsafe.Pointer(out.Addr()),
-		C.int(numBlocks), C.int(blockSize),
-		C.int(numQHeads), C.int(numKVHeads), C.int(headDim),
-		C.float(scale), C.int(tokensInLastBlock))
+	C.metal_sdpa_paged_decode_f32(b.queue, b.sdpaPagedDecodePipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(kvPool.Addr()), C.uint64_t(kvPool.Offset()), unsafe.Pointer(blockTable.Addr()), C.uint64_t(blockTable.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(numBlocks), C.int(blockSize), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), C.int(tokensInLastBlock))
 }
 
 // bytesToFloat32Slice reinterprets bytes as a float32 slice.

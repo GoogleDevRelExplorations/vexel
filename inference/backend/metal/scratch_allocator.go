@@ -98,6 +98,14 @@ func (sa *ScratchAllocator) BaseBuffer() unsafe.Pointer {
 	return sa.baseBuf
 }
 
+// Contains returns true if the given DevicePtr points to a region within this scratch buffer.
+func (sa *ScratchAllocator) Contains(ptr tensor.DevicePtr) bool {
+	if ptr.IsNil() || ptr.Location() != tensor.Metal {
+		return false
+	}
+	return ptr.Addr() == uintptr(sa.baseBuf)
+}
+
 // WriteAt writes data to the scratch buffer at the given sub-allocated region.
 // This works because Metal shared buffers map to CPU-accessible unified memory.
 func (sa *ScratchAllocator) WriteAt(ptr tensor.DevicePtr, data []byte) {

@@ -372,7 +372,7 @@ func TestScratchAllocatorAddKernel(t *testing.T) {
 	sa.WriteAt(bPtr, bData)
 
 	// Run offset-aware Add kernel: out = a + b
-	b.AddOffset(aPtr, bPtr, outPtr, n)
+	b.Add(aPtr, bPtr, outPtr, n)
 	b.Sync()
 
 	// Read back result
@@ -423,7 +423,7 @@ func TestScratchAllocatorRMSNormKernel(t *testing.T) {
 	b.ToDevice(wPtr, wData)
 
 	// Run offset-aware RMSNorm
-	b.RMSNormOffset(xPtr, wPtr, outPtr, 1, dim, eps)
+	b.RMSNorm(xPtr, wPtr, outPtr, 1, dim, eps)
 	b.Sync()
 
 	// Read result
@@ -584,7 +584,7 @@ func TestScratchAllocatorMatMulQ4_0(t *testing.T) {
 	sa.WriteAt(aScratchPtr, aBytes)
 
 	// Run offset-aware MatMulQ4_0 — this is what we're testing
-	b.MatMulQ4_0Offset(aScratchPtr, bPtr, cScratchPtr, m, n, k)
+	b.MatMulQ4_0(aScratchPtr, bPtr, cScratchPtr, m, n, k)
 	b.Sync()
 
 	// Read back results
@@ -668,7 +668,7 @@ func TestScratchAllocatorRoPE(t *testing.T) {
 	sa.WriteAt(qScratchPtr, qData)
 	sa.WriteAt(kScratchPtr, kData)
 
-	b.RoPEOffset(qScratchPtr, kScratchPtr, headDim, numHeads, numKVHeads, seqLen, startPos, 0, theta, false)
+	b.RoPE(qScratchPtr, kScratchPtr, headDim, numHeads, numKVHeads, seqLen, startPos, 0, theta, false)
 	b.Sync()
 
 	qScratchOut := sa.ReadAt(qScratchPtr, qSize*4)
@@ -762,7 +762,7 @@ func TestScratchAllocatorSDPA(t *testing.T) {
 
 	sa.WriteAt(qScratchPtr, qData)
 
-	b.SDPAOffset(qScratchPtr, kPtr, vPtr, outScratchPtr, kvLen, numQHeads, numKVHeads, headDim, scale, kvHeadStride)
+	b.SDPA(qScratchPtr, kPtr, vPtr, outScratchPtr, kvLen, numQHeads, numKVHeads, headDim, scale, kvHeadStride)
 	b.Sync()
 
 	outScratchData := sa.ReadAt(outScratchPtr, qSize*4)

@@ -696,6 +696,225 @@ func TestRoPEScatterKVF16(t *testing.T) {
 	}
 }
 
+// TestMatVecQ4_0_Fused_Offsets verifies offset-aware dispatch for fused kernels.
+// Required for correctness when sub-allocating activations from a scratch buffer.
+func TestMatVecQ4_0_Fused_Offsets(t *testing.T) {
+	b, err := NewBackend(0)
+	if err != nil {
+		t.Skipf("Metal backend not available: %v", err)
+	}
+	defer b.Close()
+
+	n, k := 128, 128
+	rng := rand.New(rand.NewSource(42))
+	offset := 1024 // test with 1KB offset
+
+	// 1. Test MatMulQ4_0_Add (out += A @ B^T)
+	t.Run("Add", func(t *testing.T) {
+		aData := make([]float32, k)
+		for i := range aData {
+			aData[i] = rng.Float32()*2 - 1
+		}
+		residualData := make([]float32, n)
+		for i := range residualData {
+			residualData[i] = rng.Float32()*2 - 1
+		}
+		// Weight matrix with valid scales
+		bData := make([]byte, n*(k/32)*18)
+		for i := 0; i < n*(k/32); i++ {
+			bData[i*18+0], bData[i*18+1] = 0x00, 0x3C // scale = 1.0
+			for j := 2; j < 18; j++ {
+				bData[i*18+j] = byte(rng.Intn(256))
+			}
+		}
+
+		aPtrBase := b.Alloc(k*4 + offset)
+		bPtr := b.Alloc(len(bData))
+		outPtrBase := b.Alloc(n*4 + offset)
+		defer b.Free(aPtrBase)
+		defer b.Free(bPtr)
+		defer b.Free(outPtrBase)
+
+		aPtr := tensor.NewDevicePtrWithOffset(tensor.Metal, aPtrBase.BaseAddr(), offset)
+		outPtr := tensor.NewDevicePtrWithOffset(tensor.Metal, outPtrBase.BaseAddr(), offset)
+
+		b.ToDevice(aPtr, float32SliceToBytes(aData))
+		b.ToDevice(bPtr, bData)
+		b.ToDevice(outPtr, float32SliceToBytes(residualData))
+
+		b.MatMulQ4_0_Add(aPtr, bPtr, outPtr, n, k)
+		b.Sync()
+
+		result := make([]float32, n)
+		resultBytes := make([]byte, n*4)
+		b.ToHost(resultBytes, outPtr)
+		for i := 0; i < n; i++ {
+			result[i] = math.Float32frombits(binary.LittleEndian.Uint32(resultBytes[i*4:]))
+		}
+
+		// Reference path
+		refMatMulPtr := b.Alloc(n * 4)
+		defer b.Free(refMatMulPtr)
+		b.MatMulQ4_0(aPtr, bPtr, refMatMulPtr, 1, n, k)
+		b.Sync()
+		refMatMulBytes := make([]byte, n*4)
+		b.ToHost(refMatMulBytes, refMatMulPtr)
+		refMatMul := bytesToFloat32Slice(refMatMulBytes)
+
+		for i := 0; i < n; i++ {
+			expected := residualData[i] + refMatMul[i]
+			if math.Abs(float64(result[i]-expected)) > 1e-5 {
+				t.Fatalf("Add offset mismatch at idx %d: expected %f, got %f", i, expected, result[i])
+			}
+		}
+	})
+
+	// 2. Test MatMulQ4_0_F16In (A is FP16, out = A @ B^T)
+	t.Run("F16In", func(t *testing.T) {
+		aDataF32 := make([]float32, k)
+		for i := range aDataF32 {
+			aDataF32[i] = rng.Float32()*2 - 1
+		}
+		aDataF16 := make([]byte, k*2)
+		for i, f := range aDataF32 {
+			h := float32ToUint16(f)
+			binary.LittleEndian.PutUint16(aDataF16[i*2:], h)
+		}
+		bData := make([]byte, n*(k/32)*18)
+		for i := 0; i < n*(k/32); i++ {
+			bData[i*18+0], bData[i*18+1] = 0x00, 0x3C // scale = 1.0
+			for j := 2; j < 18; j++ {
+				bData[i*18+j] = byte(rng.Intn(256))
+			}
+		}
+
+		// Alloc with offset
+		aPtrBase := b.Alloc(k*2 + offset)
+		bPtr := b.Alloc(len(bData))
+		outPtrBase := b.Alloc(n*4 + offset)
+		defer b.Free(aPtrBase)
+		defer b.Free(bPtr)
+		defer b.Free(outPtrBase)
+
+		aPtr := tensor.NewDevicePtrWithOffset(tensor.Metal, aPtrBase.BaseAddr(), offset)
+		outPtr := tensor.NewDevicePtrWithOffset(tensor.Metal, outPtrBase.BaseAddr(), offset)
+
+		b.ToDevice(aPtr, aDataF16)
+		b.ToDevice(bPtr, bData)
+
+		b.MatMulQ4_0_F16In(aPtr, bPtr, outPtr, n, k)
+		b.Sync()
+
+		resultBytes := make([]byte, n*4)
+		b.ToHost(resultBytes, outPtr)
+		result := bytesToFloat32Slice(resultBytes)
+
+		// Reference path: use MatMulQ4_0_F16In at offset 0
+		aPtrRef := b.Alloc(k * 2)
+		outPtrRef := b.Alloc(n * 4)
+		defer b.Free(aPtrRef)
+		defer b.Free(outPtrRef)
+		
+		b.ToDevice(aPtrRef, aDataF16)
+		b.MatMulQ4_0_F16In(aPtrRef, bPtr, outPtrRef, n, k)
+		b.Sync()
+		
+		refBytes := make([]byte, n*4)
+		b.ToHost(refBytes, outPtrRef)
+		ref := bytesToFloat32Slice(refBytes)
+
+		for i := 0; i < n; i++ {
+			if result[i] != ref[i] {
+				t.Fatalf("F16In offset mismatch at idx %d: expected %f, got %f", i, ref[i], result[i])
+			}
+		}
+	})
+
+	// 3. Test ScatterKVF32ToF16 with offsets
+	t.Run("ScatterKVF32ToF16", func(t *testing.T) {
+		newTokens, numKVHeads, headDim := 1, 32, 128
+		maxSeqLen, seqPos := 2048, 10
+		totalElements := newTokens * numKVHeads * headDim
+		
+		srcData := make([]float32, totalElements)
+		for i := range srcData {
+			srcData[i] = rng.Float32()
+		}
+		
+		srcPtrBase := b.Alloc(totalElements*4 + offset)
+		dstPtr := b.Alloc(numKVHeads * maxSeqLen * headDim * 2) // F16 dst
+		defer b.Free(srcPtrBase)
+		defer b.Free(dstPtr)
+		
+		srcPtr := tensor.NewDevicePtrWithOffset(tensor.Metal, srcPtrBase.BaseAddr(), offset)
+		b.ToDevice(srcPtr, float32SliceToBytes(srcData))
+		
+		b.ScatterKVF32ToF16(srcPtr, dstPtr, newTokens, numKVHeads, headDim, maxSeqLen, seqPos)
+		b.Sync()
+		
+		// Verify result at seqPos
+		resultBytes := make([]byte, numKVHeads * maxSeqLen * headDim * 2)
+		b.ToHost(resultBytes, dstPtr)
+		
+		for h := 0; h < numKVHeads; h++ {
+			for d := 0; d < headDim; d++ {
+				srcIdx := h * headDim + d
+				dstIdx := (h * maxSeqLen + seqPos) * headDim + d
+				
+				expected := srcData[srcIdx]
+				actualH := binary.LittleEndian.Uint16(resultBytes[dstIdx*2:])
+				actual := float16ToFloat32(actualH)
+				
+				if math.Abs(float64(actual-expected)) > 1e-3 {
+					t.Fatalf("Scatter offset mismatch at head %d, dim %d: expected %f, got %f", h, d, expected, actual)
+				}
+			}
+		}
+	})
+}
+
+// Simple float16 (uint16) to float32 conversion for testing
+func float16ToFloat32(h uint16) float32 {
+	s := uint32((h & 0x8000) << 16)
+	e := int32((h & 0x7C00) >> 10)
+	m := uint32(h & 0x03FF)
+
+	if e == 0 {
+		if m == 0 {
+			return math.Float32frombits(s)
+		}
+		// Denormal
+		for (m & 0x0400) == 0 {
+			m <<= 1
+			e--
+		}
+		e++
+		m &= 0x03FF
+	} else if e == 31 {
+		if m == 0 {
+			return math.Float32frombits(s | 0x7F800000)
+		}
+		return math.Float32frombits(s | 0x7F800000 | (m << 13))
+	}
+
+	e = e - 15 + 127
+	return math.Float32frombits(s | uint32(e<<23) | (m << 13))
+}
+
+func float32ToUint16(f float32) uint16 {
+	bits := math.Float32bits(f)
+	s := uint16((bits >> 16) & 0x8000)
+	e := int16((bits >> 23) & 0xFF) - 127 + 15
+	m := uint16((bits >> 13) & 0x03FF)
+	if e <= 0 {
+		return s
+	} else if e >= 31 {
+		return s | 0x7C00
+	}
+	return s | (uint16(e) << 10) | m
+}
+
+
 // float32ToFloat16CPU converts f32 to f16 (truncation, not rounding) for test data generation.
 func float32ToFloat16CPU(f float32) uint16 {
 	bits := math.Float32bits(f)
@@ -713,4 +932,3 @@ func float32ToFloat16CPU(f float32) uint16 {
 }
 
 // float16ToFloat32CPU is defined in q4_kernel_test.go
-

@@ -10802,19 +10802,26 @@ void* metal_buffer_contents(void* buffer) {
     return [buf contents];
 }
 
-void metal_copy_to_buffer(void* buffer, const void* src, size_t size) {
+void metal_copy_to_buffer(void* buffer, uint64_t offset, const void* src, size_t size) {
     id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
-    memcpy([buf contents], src, size);
+    memcpy((char*)[buf contents] + offset, src, size);
 }
 
-void metal_copy_from_buffer(void* dst, void* buffer, size_t size) {
+void metal_copy_from_buffer(void* dst, void* buffer, uint64_t offset, size_t size) {
     id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
-    memcpy(dst, [buf contents], size);
+    memcpy(dst, (char*)[buf contents] + offset, size);
 }
+
+// Forward declaration for batch mode check
+static inline bool is_batch_mode(void);
 
 // GPU-to-GPU buffer copy using blit encoder
 void metal_copy_buffer(void* queue, void* srcBuffer, size_t srcOffset,
                        void* dstBuffer, size_t dstOffset, size_t size) {
+    if (is_batch_mode()) {
+        metal_copy_buffer_batched(queue, srcBuffer, srcOffset, dstBuffer, dstOffset, size);
+        return;
+    }
     id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
     id<MTLBuffer> src = (__bridge id<MTLBuffer>)srcBuffer;
     id<MTLBuffer> dst = (__bridge id<MTLBuffer>)dstBuffer;
@@ -10826,7 +10833,6 @@ void metal_copy_buffer(void* queue, void* srcBuffer, size_t srcOffset,
     [blit endEncoding];
 
     [commandBuffer commit];
-    // [commandBuffer waitUntilCompleted]; // Make async to avoid CPU blocking
 }
 
 // Global batch state (thread-local would be better for multi-threading)
@@ -10848,9 +10854,6 @@ static inline uint64_t mach_to_ns(uint64_t mach_time_val) {
     }
     return mach_time_val * g_timebaseInfo.numer / g_timebaseInfo.denom;
 }
-
-// Forward declaration for batch mode check
-static inline bool is_batch_mode(void);
 
 // GPU-to-GPU buffer copy that integrates with command batching.
 // If in batch mode, ends compute encoder, does blit on same command buffer,
@@ -11071,7 +11074,7 @@ static inline void finish_encode(id<MTLComputeCommandEncoder> encoder, id<MTLCom
 
 // Helper to dispatch a compute kernel (supports batching)
 static void dispatch_kernel(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pipeline,
-                           NSArray* buffers, NSArray* constants, MTLSize gridSize) {
+                           NSArray* buffers, NSArray* offsets, NSArray* constants, MTLSize gridSize) {
     id<MTLCommandBuffer> cmdBuffer;
     bool shouldCommit;
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
@@ -11081,7 +11084,8 @@ static void dispatch_kernel(id<MTLCommandQueue> queue, id<MTLComputePipelineStat
     // Set buffers
     for (NSUInteger i = 0; i < buffers.count; i++) {
         id<MTLBuffer> buf = buffers[i];
-        [encoder setBuffer:buf offset:0 atIndex:i];
+        uint64_t off = [offsets[i] unsignedLongLongValue];
+        [encoder setBuffer:buf offset:off atIndex:i];
     }
 
     // Set constants (starting after buffers)
@@ -11106,9 +11110,7 @@ static void dispatch_kernel(id<MTLCommandQueue> queue, id<MTLComputePipelineStat
 }
 
 // Custom kernel for C = A @ B^T with SIMD
-void metal_matmul_transposed_f32(void* queuePtr, void* pipelinePtr,
-                                  void* A, void* B, void* C,
-                                  int M, int N, int K) {
+void metal_matmul_transposed_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11117,18 +11119,17 @@ void metal_matmul_transposed_f32(void* queuePtr, void* pipelinePtr,
         (__bridge id<MTLBuffer>)B,
         (__bridge id<MTLBuffer>)C
     ];
+    NSArray* offsets = @[ @(AOff), @(BOff), @(COff) ];
     NSArray* constants = @[
         [NSData dataWithBytes:&M length:sizeof(M)],
         [NSData dataWithBytes:&N length:sizeof(N)],
         [NSData dataWithBytes:&K length:sizeof(K)]
     ];
 
-    dispatch_kernel(queue, pipeline, buffers, constants, MTLSizeMake(N, M, 1));
+    dispatch_kernel(queue, pipeline, buffers, offsets, constants, MTLSizeMake(N, M, 1));
 }
 
-void metal_matmul_f32(void* queuePtr, void* pipelinePtr,
-                      void* A, void* B, void* C,
-                      int M, int N, int K) {
+void metal_matmul_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11137,6 +11138,7 @@ void metal_matmul_f32(void* queuePtr, void* pipelinePtr,
         (__bridge id<MTLBuffer>)B,
         (__bridge id<MTLBuffer>)C
     ];
+    NSArray* offsets = @[ @(AOff), @(BOff), @(COff) ];
     NSArray* constants = @[
         [NSData dataWithBytes:&M length:sizeof(M)],
         [NSData dataWithBytes:&N length:sizeof(N)],
@@ -11144,24 +11146,23 @@ void metal_matmul_f32(void* queuePtr, void* pipelinePtr,
     ];
 
     // Grid covers output matrix [N, M]
-    dispatch_kernel(queue, pipeline, buffers, constants, MTLSizeMake(N, M, 1));
+    dispatch_kernel(queue, pipeline, buffers, offsets, constants, MTLSizeMake(N, M, 1));
 }
 
 // Optimized matrix-vector multiply: C = A @ B^T for M=1 case
 // Uses threadgroup reduction for better parallelism
-void metal_matvec_transposed_f32(void* queuePtr, void* pipelinePtr,
-                                  void* A, void* B, void* C,
-                                  int N, int K) {
+void metal_matvec_transposed_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
-    id<MTLCommandBuffer> cmdBuffer = [queue commandBuffer];
-    id<MTLComputeCommandEncoder> encoder = [cmdBuffer computeCommandEncoder];
+    id<MTLCommandBuffer> cmdBuffer;
+    bool shouldCommit;
+    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -11177,15 +11178,12 @@ void metal_matvec_transposed_f32(void* queuePtr, void* pipelinePtr,
     MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
 
     [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    [encoder endEncoding];
-    [cmdBuffer commit];
+    finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
 // Q4_0 quantized matrix-vector multiply: C = A @ B^T where B is Q4_0
 // Each threadgroup handles one output element with 256 threads
-void metal_matvec_q4_0_transposed_f32(void* queuePtr, void* pipelinePtr,
-                                       void* A, void* B, void* C,
-                                       int N, int K) {
+void metal_matvec_q4_0_transposed_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11194,9 +11192,9 @@ void metal_matvec_q4_0_transposed_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -11216,9 +11214,7 @@ void metal_matvec_q4_0_transposed_f32(void* queuePtr, void* pipelinePtr,
 
 // Q4_0 multi-output matvec: 8 outputs per threadgroup using simdgroups
 // Grid: ceil(N/8) threadgroups of 256 threads
-void metal_matvec_q4_0_multi_output_f32(void* queuePtr, void* pipelinePtr,
-                                         void* A, void* B, void* C,
-                                         int N, int K) {
+void metal_matvec_q4_0_multi_output_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11227,9 +11223,9 @@ void metal_matvec_q4_0_multi_output_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -11247,9 +11243,7 @@ void metal_matvec_q4_0_multi_output_f32(void* queuePtr, void* pipelinePtr,
 
 // Q4_0 v2 matvec: llama.cpp-matched, 8 outputs per threadgroup (4 per SG × 2 SGs)
 // Grid: ceil(N/8) threadgroups of 64 threads
-void metal_matvec_q4_0_v2_f32(void* queuePtr, void* pipelinePtr,
-                               void* A, void* B, void* C,
-                               int N, int K) {
+void metal_matvec_q4_0_v2_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11258,9 +11252,9 @@ void metal_matvec_q4_0_v2_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -11277,41 +11271,11 @@ void metal_matvec_q4_0_v2_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // Q4_0 v2 matvec offset-aware: 8 outputs per TG, 64 threads, fused nibble-masking
-void metal_matvec_q4_0_v2_f32_offset(void* queuePtr, void* pipelinePtr,
-                                      void* A, uint64_t aOff,
-                                      void* B,
-                                      void* C, uint64_t cOff,
-                                      int N, int K) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:aOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:cOff atIndex:2];
-    [encoder setBytes:&N length:sizeof(N) atIndex:3];
-    [encoder setBytes:&K length:sizeof(K) atIndex:4];
-
-    int outputsPerTG = 8;  // MV2_NR0 * MV2_NSG
-    int threadgroupSize = 64;  // MV2_NSG * 32
-    int numThreadgroups = (N + outputsPerTG - 1) / outputsPerTG;
-
-    MTLSize threadgroups = MTLSizeMake(numThreadgroups, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
 
 // Q4_0 NR2 matvec: 16 outputs per threadgroup (2 per simdgroup)
 // Grid: ceil(N/16) threadgroups of 256 threads
-void metal_matvec_q4_0_nr2_f32(void* queuePtr, void* pipelinePtr,
-                                void* A, void* B, void* C,
-                                int N, int K) {
+void metal_matvec_q4_0_nr2_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11320,9 +11284,9 @@ void metal_matvec_q4_0_nr2_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -11340,9 +11304,7 @@ void metal_matvec_q4_0_nr2_f32(void* queuePtr, void* pipelinePtr,
 
 // Q4_0 NR4 matvec: 32 outputs per threadgroup (4 per simdgroup)
 // Grid: ceil(N/32) threadgroups of 256 threads
-void metal_matvec_q4_0_nr4_f32(void* queuePtr, void* pipelinePtr,
-                                void* A, void* B, void* C,
-                                int N, int K) {
+void metal_matvec_q4_0_nr4_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11351,9 +11313,9 @@ void metal_matvec_q4_0_nr4_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -11371,9 +11333,7 @@ void metal_matvec_q4_0_nr4_f32(void* queuePtr, void* pipelinePtr,
 
 // Q4_0 collaborative matvec (llama.cpp-style thread collaboration)
 // 2 threads per block, stride 16, 32 outputs per threadgroup
-void metal_matvec_q4_0_collab_f32(void* queuePtr, void* pipelinePtr,
-                                   void* A, void* B, void* C,
-                                   int N, int K) {
+void metal_matvec_q4_0_collab_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11382,9 +11342,9 @@ void metal_matvec_q4_0_collab_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -11402,9 +11362,7 @@ void metal_matvec_q4_0_collab_f32(void* queuePtr, void* pipelinePtr,
 
 // Q4_0 optimized matvec with shared memory: 32 outputs per threadgroup
 // Grid: ceil(N/32) threadgroups of 256 threads
-void metal_matvec_q4_0_optimized_f32(void* queuePtr, void* pipelinePtr,
-                                      void* A, void* B, void* C,
-                                      int N, int K) {
+void metal_matvec_q4_0_optimized_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11413,9 +11371,9 @@ void metal_matvec_q4_0_optimized_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -11437,9 +11395,7 @@ void metal_matvec_q4_0_optimized_f32(void* queuePtr, void* pipelinePtr,
 
 // Q4_0 batched matmul: one threadgroup per output element
 // Grid: (N, M) threadgroups of 256 threads
-void metal_matmul_q4_0_batched_f32(void* queuePtr, void* pipelinePtr,
-                                    void* A, void* B, void* C,
-                                    int M, int N, int K) {
+void metal_matmul_q4_0_batched_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11452,9 +11408,9 @@ void metal_matmul_q4_0_batched_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&M length:sizeof(M) atIndex:3];
     [encoder setBytes:&N length:sizeof(N) atIndex:4];
     [encoder setBytes:&K length:sizeof(K) atIndex:5];
@@ -11668,9 +11624,7 @@ void metal_matmul_bf16_batched_f32(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matmul_q4_0_simdgroup_f32(void* queuePtr, void* pipelinePtr,
-                                      void* A, void* B, void* C,
-                                      int M, int N, int K) {
+void metal_matmul_q4_0_simdgroup_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11689,9 +11643,9 @@ void metal_matmul_q4_0_simdgroup_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&M length:sizeof(M) atIndex:3];
     [encoder setBytes:&N length:sizeof(N) atIndex:4];
     [encoder setBytes:&K length:sizeof(K) atIndex:5];
@@ -11709,9 +11663,7 @@ void metal_matmul_q4_0_simdgroup_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // V2: TILE_M=64, TILE_N=32, TILE_K=32, 4 SG × 128 threads, swizzled shared memory
-void metal_matmul_q4_0_simdgroup_v2_f32(void* queuePtr, void* pipelinePtr,
-                                         void* A, void* B, void* C,
-                                         int M, int N, int K) {
+void metal_matmul_q4_0_simdgroup_v2_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11730,9 +11682,9 @@ void metal_matmul_q4_0_simdgroup_v2_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&M length:sizeof(M) atIndex:3];
     [encoder setBytes:&N length:sizeof(N) atIndex:4];
     [encoder setBytes:&K length:sizeof(K) atIndex:5];
@@ -11749,9 +11701,7 @@ void metal_matmul_q4_0_simdgroup_v2_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // Q4_0 simdgroup GEMM v3 dispatch (blocked shared memory layout)
-void metal_matmul_q4_0_simdgroup_v3_f32(void* queuePtr, void* pipelinePtr,
-                                         void* A, void* B, void* C,
-                                         int M, int N, int K) {
+void metal_matmul_q4_0_simdgroup_v3_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11770,9 +11720,9 @@ void metal_matmul_q4_0_simdgroup_v3_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&M length:sizeof(M) atIndex:3];
     [encoder setBytes:&N length:sizeof(N) atIndex:4];
     [encoder setBytes:&K length:sizeof(K) atIndex:5];
@@ -11788,46 +11738,11 @@ void metal_matmul_q4_0_simdgroup_v3_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // Q4_0 simdgroup GEMM v3 offset-aware dispatch (blocked shared memory layout)
-void metal_matmul_q4_0_simdgroup_v3_f32_offset(void* queuePtr, void* pipelinePtr,
-                                                 void* A, uint64_t aOff,
-                                                 void* B,
-                                                 void* C, uint64_t cOff,
-                                                 int M, int N, int K) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
-    int TILE_M = 64;
-    int TILE_N = 32;
-    int threadgroupSize = 128;
-    int sharedMemTotal = 6144;  // sa: 4096 + sb: 2048
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:aOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:cOff atIndex:2];
-    [encoder setBytes:&M length:sizeof(M) atIndex:3];
-    [encoder setBytes:&N length:sizeof(N) atIndex:4];
-    [encoder setBytes:&K length:sizeof(K) atIndex:5];
-    [encoder setThreadgroupMemoryLength:sharedMemTotal atIndex:0];
-
-    int tilesN = (N + TILE_N - 1) / TILE_N;
-    int tilesM = (M + TILE_M - 1) / TILE_M;
-    MTLSize threadgroups = MTLSizeMake(tilesN, tilesM, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
 
 // Q6_K multi-output matvec: 8 outputs per threadgroup using simdgroups
 // Grid: ceil(N/8) threadgroups of 256 threads
-void metal_matvec_q6k_multi_output_f32(void* queuePtr, void* pipelinePtr,
-                                        void* A, void* B, void* C,
-                                        int N, int K) {
+void metal_matvec_q6k_multi_output_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11836,9 +11751,9 @@ void metal_matvec_q6k_multi_output_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -11856,9 +11771,7 @@ void metal_matvec_q6k_multi_output_f32(void* queuePtr, void* pipelinePtr,
 
 // Q6_K NR2 matvec: 16 outputs per threadgroup (2 per simdgroup)
 // Grid: ceil(N/16) threadgroups of 256 threads
-void metal_matvec_q6k_nr2_f32(void* queuePtr, void* pipelinePtr,
-                               void* A, void* B, void* C,
-                               int N, int K) {
+void metal_matvec_q6k_nr2_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -11867,9 +11780,9 @@ void metal_matvec_q6k_nr2_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -12012,9 +11925,7 @@ void metal_matvec_q5k_multi_output_f32(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matvec_q5k_nr2_f32_v4(void* queuePtr, void* pipelinePtr,
-                                  void* A, void* B, void* C,
-                                  int N, int K, void* offsetsPtr) {
+void metal_matvec_q5k_nr2_f32_v4(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K, void* offsetsPtr) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
     uint64_t* offsets = (uint64_t*)offsetsPtr;
@@ -12043,363 +11954,10 @@ void metal_matvec_q5k_nr2_f32_v4(void* queuePtr, void* pipelinePtr,
 }
 
 void metal_rmsnorm_f32(void* queuePtr, void* pipelinePtr,
-                       void* x, void* weight, void* out,
+                       void* x, uint64_t xOff,
+                       void* weight, uint64_t weightOff,
+                       void* out, uint64_t outOff,
                        int batchSize, int dim, float eps) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    int threadgroupSize = 256;
-    int numWarps = (threadgroupSize + 31) / 32;
-    int sharedMemSize = numWarps * sizeof(float);
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)weight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:2];
-    [encoder setBytes:&dim length:sizeof(dim) atIndex:3];
-    [encoder setBytes:&eps length:sizeof(eps) atIndex:4];
-    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
-
-    // One threadgroup per row
-    MTLSize threadgroups = MTLSizeMake(batchSize, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-void metal_rmsnorm_f32_to_f16(void* queuePtr, void* pipelinePtr,
-                               void* x, void* weight, void* out,
-                               int batchSize, int dim, float eps) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    int threadgroupSize = 256;
-    int numWarps = (threadgroupSize + 31) / 32;
-    int sharedMemSize = numWarps * sizeof(float);
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)weight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:2];
-    [encoder setBytes:&dim length:sizeof(dim) atIndex:3];
-    [encoder setBytes:&eps length:sizeof(eps) atIndex:4];
-    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
-
-    // One threadgroup per row
-    MTLSize threadgroups = MTLSizeMake(batchSize, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-void metal_layernorm_f32(void* queuePtr, void* pipelinePtr,
-                         void* x, void* weight, void* bias, void* out,
-                         int batchSize, int dim, float eps) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    int threadgroupSize = 256;
-    int numWarps = (threadgroupSize + 31) / 32;
-    // LayerNorm needs 2 * numWarps for sum and sumSq
-    int sharedMemSize = numWarps * 2 * sizeof(float);
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)weight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)bias offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
-    [encoder setBytes:&dim length:sizeof(dim) atIndex:4];
-    [encoder setBytes:&eps length:sizeof(eps) atIndex:5];
-    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
-
-    // One threadgroup per row
-    MTLSize threadgroups = MTLSizeMake(batchSize, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-void metal_gelu_f32(void* queuePtr, void* pipelinePtr,
-                    void* x, void* out, int n) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    NSArray* buffers = @[
-        (__bridge id<MTLBuffer>)x,
-        (__bridge id<MTLBuffer>)out
-    ];
-
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
-}
-
-void metal_gelu_mul_f32(void* queuePtr, void* pipelinePtr,
-                        void* gate, void* up, void* out, int n) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    NSArray* buffers = @[
-        (__bridge id<MTLBuffer>)gate,
-        (__bridge id<MTLBuffer>)up,
-        (__bridge id<MTLBuffer>)out
-    ];
-
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
-}
-
-void metal_add_bias_f32(void* queuePtr, void* pipelinePtr,
-                        void* x, void* bias, void* out,
-                        int rows, int cols) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    int totalElements = rows * cols;
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)bias offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:2];
-    [encoder setBytes:&cols length:sizeof(cols) atIndex:3];
-
-    // One thread per element
-    int threadgroupSize = 256;
-    int numThreadgroups = (totalElements + threadgroupSize - 1) / threadgroupSize;
-    MTLSize threadgroups = MTLSizeMake(numThreadgroups, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-void metal_add_rmsnorm_f32(void* queuePtr, void* pipelinePtr,
-                           void* x, void* residual, void* weight, void* out,
-                           int batchSize, int dim, float eps) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    int threadgroupSize = 256;
-    int numWarps = (threadgroupSize + 31) / 32;
-    int sharedMemSize = numWarps * sizeof(float);
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)residual offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)weight offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
-    [encoder setBytes:&dim length:sizeof(dim) atIndex:4];
-    [encoder setBytes:&eps length:sizeof(eps) atIndex:5];
-    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
-
-    MTLSize threadgroups = MTLSizeMake(batchSize, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-void metal_rope_f32(void* queuePtr, void* pipelinePtr,
-                    void* q, void* k,
-                    int batchSize, int seqLen, int numHeads, int headDim,
-                    int startPos, float theta) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    NSArray* buffers = @[
-        (__bridge id<MTLBuffer>)q,
-        (__bridge id<MTLBuffer>)k
-    ];
-    NSArray* constants = @[
-        [NSData dataWithBytes:&seqLen length:sizeof(seqLen)],
-        [NSData dataWithBytes:&numHeads length:sizeof(numHeads)],
-        [NSData dataWithBytes:&headDim length:sizeof(headDim)],
-        [NSData dataWithBytes:&startPos length:sizeof(startPos)],
-        [NSData dataWithBytes:&theta length:sizeof(theta)]
-    ];
-
-    dispatch_kernel(queue, pipeline, buffers, constants, MTLSizeMake(seqLen, numHeads, 1));
-}
-
-void metal_rope_gqa_f32(void* queuePtr, void* pipelinePtr,
-                        void* q, void* k,
-                        int seqLen, int numQHeads, int numKVHeads, int headDim,
-                        int startPos, int ropeDim, float theta, int ropeNeox) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    NSArray* buffers = @[
-        (__bridge id<MTLBuffer>)q,
-        (__bridge id<MTLBuffer>)k
-    ];
-    NSArray* constants = @[
-        [NSData dataWithBytes:&seqLen length:sizeof(seqLen)],
-        [NSData dataWithBytes:&numQHeads length:sizeof(numQHeads)],
-        [NSData dataWithBytes:&numKVHeads length:sizeof(numKVHeads)],
-        [NSData dataWithBytes:&headDim length:sizeof(headDim)],
-        [NSData dataWithBytes:&startPos length:sizeof(startPos)],
-        [NSData dataWithBytes:&ropeDim length:sizeof(ropeDim)],
-        [NSData dataWithBytes:&theta length:sizeof(theta)],
-        [NSData dataWithBytes:&ropeNeox length:sizeof(ropeNeox)]
-    ];
-
-    // Dispatch with max(numQHeads, numKVHeads) threads per position
-    int maxHeads = numQHeads > numKVHeads ? numQHeads : numKVHeads;
-    dispatch_kernel(queue, pipeline, buffers, constants, MTLSizeMake(seqLen, maxHeads, 1));
-}
-
-// RoPE with pre-computed per-dimension inverse frequencies (learned RoPE scaling, Gemma 2)
-void metal_rope_gqa_scaled_f32(void* queuePtr, void* pipelinePtr,
-                                void* q, void* k, void* freqs,
-                                int seqLen, int numQHeads, int numKVHeads, int headDim,
-                                int startPos, int ropeNeox) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    NSArray* buffers = @[
-        (__bridge id<MTLBuffer>)q,
-        (__bridge id<MTLBuffer>)k,
-        (__bridge id<MTLBuffer>)freqs
-    ];
-    NSArray* constants = @[
-        [NSData dataWithBytes:&seqLen length:sizeof(seqLen)],
-        [NSData dataWithBytes:&numQHeads length:sizeof(numQHeads)],
-        [NSData dataWithBytes:&numKVHeads length:sizeof(numKVHeads)],
-        [NSData dataWithBytes:&headDim length:sizeof(headDim)],
-        [NSData dataWithBytes:&startPos length:sizeof(startPos)],
-        [NSData dataWithBytes:&ropeNeox length:sizeof(ropeNeox)]
-    ];
-
-    int maxHeads = numQHeads > numKVHeads ? numQHeads : numKVHeads;
-    dispatch_kernel(queue, pipeline, buffers, constants, MTLSizeMake(seqLen, maxHeads, 1));
-}
-
-void metal_softmax_f32(void* queuePtr, void* pipelinePtr,
-                       void* x, void* out,
-                       int batchSize, int dim) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    NSArray* buffers = @[
-        (__bridge id<MTLBuffer>)x,
-        (__bridge id<MTLBuffer>)out
-    ];
-    NSArray* constants = @[
-        [NSData dataWithBytes:&dim length:sizeof(dim)]
-    ];
-
-    dispatch_kernel(queue, pipeline, buffers, constants, MTLSizeMake(batchSize, 1, 1));
-}
-
-void metal_silu_f32(void* queuePtr, void* pipelinePtr,
-                    void* x, void* out, int n) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    NSArray* buffers = @[
-        (__bridge id<MTLBuffer>)x,
-        (__bridge id<MTLBuffer>)out
-    ];
-
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
-}
-
-// Fused SiLU+Mul: out = silu(gate) * up
-void metal_silu_mul_f32(void* queuePtr, void* pipelinePtr,
-                        void* gate, void* up, void* out, int n) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    NSArray* buffers = @[
-        (__bridge id<MTLBuffer>)gate,
-        (__bridge id<MTLBuffer>)up,
-        (__bridge id<MTLBuffer>)out
-    ];
-
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
-}
-
-void metal_silu_mul_f32_to_f16(void* queuePtr, void* pipelinePtr,
-                                void* gate, void* up, void* out, int n) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    NSArray* buffers = @[
-        (__bridge id<MTLBuffer>)gate,
-        (__bridge id<MTLBuffer>)up,
-        (__bridge id<MTLBuffer>)out
-    ];
-
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
-}
-
-void metal_add_f32(void* queuePtr, void* pipelinePtr,
-                   void* a, void* b, void* out, int n) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    NSArray* buffers = @[
-        (__bridge id<MTLBuffer>)a,
-        (__bridge id<MTLBuffer>)b,
-        (__bridge id<MTLBuffer>)out
-    ];
-
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
-}
-
-// Offset-aware variants: operate on sub-regions of shared MTLBuffers.
-// These enable scratch-allocated tensors to be used without separate buffer objects.
-
-void metal_add_f32_offset(void* queuePtr, void* pipelinePtr,
-                          void* a, uint64_t aOff,
-                          void* b, uint64_t bOff,
-                          void* out, uint64_t outOff, int n) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)a offset:aOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)b offset:bOff atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:2];
-
-    MTLSize threadgroupSize = MTLSizeMake(
-        MIN(pipeline.maxTotalThreadsPerThreadgroup, (NSUInteger)n), 1, 1);
-    MTLSize threadgroups = MTLSizeMake(
-        ((NSUInteger)n + threadgroupSize.width - 1) / threadgroupSize.width, 1, 1);
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadgroupSize];
-
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-void metal_rmsnorm_f32_offset(void* queuePtr, void* pipelinePtr,
-                              void* x, uint64_t xOff,
-                              void* weight, uint64_t weightOff,
-                              void* out, uint64_t outOff,
-                              int batchSize, int dim, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -12419,6 +11977,7 @@ void metal_rmsnorm_f32_offset(void* queuePtr, void* pipelinePtr,
     [encoder setBytes:&eps length:sizeof(eps) atIndex:4];
     [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
 
+    // One threadgroup per row
     MTLSize threadgroups = MTLSizeMake(batchSize, 1, 1);
     MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
     [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
@@ -12426,101 +11985,118 @@ void metal_rmsnorm_f32_offset(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_silu_mul_f32_offset(void* queuePtr, void* pipelinePtr,
-                               void* gate, uint64_t gateOff,
-                               void* up, uint64_t upOff,
-                               void* out, uint64_t outOff, int n) {
+void metal_rmsnorm_f32_to_f16(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* weight, uint64_t weightOff, void* out, uint64_t outOff, int batchSize, int dim, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    int threadgroupSize = 256;
+    int numWarps = (threadgroupSize + 31) / 32;
+    int sharedMemSize = numWarps * sizeof(float);
 
     id<MTLCommandBuffer> cmdBuffer;
     bool shouldCommit;
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)gate offset:gateOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)up offset:upOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)weight offset:weightOff atIndex:1];
     [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:2];
+    [encoder setBytes:&dim length:sizeof(dim) atIndex:3];
+    [encoder setBytes:&eps length:sizeof(eps) atIndex:4];
+    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
 
-    MTLSize threadgroupSize = MTLSizeMake(
-        MIN(pipeline.maxTotalThreadsPerThreadgroup, (NSUInteger)n), 1, 1);
-    MTLSize threadgroups = MTLSizeMake(
-        ((NSUInteger)n + threadgroupSize.width - 1) / threadgroupSize.width, 1, 1);
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadgroupSize];
+    // One threadgroup per row
+    MTLSize threadgroups = MTLSizeMake(batchSize, 1, 1);
+    MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
+    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
 
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-// --- Offset-aware Q4_0 matmul variants ---
-// A and C use offsets (scratch-allocated activations), B (weights) always offset 0.
-
-void metal_matvec_q4_0_multi_output_f32_offset(void* queuePtr, void* pipelinePtr,
-                                                void* A, uint64_t aOff,
-                                                void* B,
-                                                void* C, uint64_t cOff,
-                                                int N, int K) {
+void metal_layernorm_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* weight, uint64_t weightOff, void* bias, uint64_t biasOff, void* out, uint64_t outOff, int batchSize, int dim, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    int threadgroupSize = 256;
+    int numWarps = (threadgroupSize + 31) / 32;
+    // LayerNorm needs 2 * numWarps for sum and sumSq
+    int sharedMemSize = numWarps * 2 * sizeof(float);
 
     id<MTLCommandBuffer> cmdBuffer;
     bool shouldCommit;
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:aOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:cOff atIndex:2];
-    [encoder setBytes:&N length:sizeof(N) atIndex:3];
-    [encoder setBytes:&K length:sizeof(K) atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)weight offset:weightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)bias offset:biasOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
+    [encoder setBytes:&dim length:sizeof(dim) atIndex:4];
+    [encoder setBytes:&eps length:sizeof(eps) atIndex:5];
+    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
 
-    int outputsPerTG = 8;
-    int threadgroupSize = 256;
-    int numThreadgroups = (N + outputsPerTG - 1) / outputsPerTG;
-
-    MTLSize threadgroups = MTLSizeMake(numThreadgroups, 1, 1);
+    // One threadgroup per row
+    MTLSize threadgroups = MTLSizeMake(batchSize, 1, 1);
     MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-
     [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
+
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-// Q4_0 NR2 matvec offset-aware: 16 outputs per threadgroup (2 per simdgroup)
-// A and C use offsets (scratch-allocated), B (weights) always at offset 0.
-void metal_matvec_q4_0_nr2_f32_offset(void* queuePtr, void* pipelinePtr,
-                                       void* A, uint64_t aOff,
-                                       void* B,
-                                       void* C, uint64_t cOff,
-                                       int N, int K) {
+void metal_gelu_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* out, uint64_t outOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    NSArray* buffers = @[
+        (__bridge id<MTLBuffer>)x,
+        (__bridge id<MTLBuffer>)out
+    ];
+    NSArray* offsets = @[ @(xOff), @(outOff) ];
+
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
+}
+
+void metal_gelu_mul_f32(void* queuePtr, void* pipelinePtr, void* gate, uint64_t gateOff, void* up, uint64_t upOff, void* out, uint64_t outOff, int n) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    NSArray* buffers = @[
+        (__bridge id<MTLBuffer>)gate,
+        (__bridge id<MTLBuffer>)up,
+        (__bridge id<MTLBuffer>)out
+    ];
+    NSArray* offsets = @[ @(gateOff), @(upOff), @(outOff) ];
+
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
+}
+
+void metal_add_bias_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* bias, uint64_t biasOff, void* out, uint64_t outOff, int rows, int cols) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    int totalElements = rows * cols;
 
     id<MTLCommandBuffer> cmdBuffer;
     bool shouldCommit;
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:aOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:cOff atIndex:2];
-    [encoder setBytes:&N length:sizeof(N) atIndex:3];
-    [encoder setBytes:&K length:sizeof(K) atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)bias offset:biasOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:2];
+    [encoder setBytes:&cols length:sizeof(cols) atIndex:3];
 
-    int outputsPerTG = 16;
+    // One thread per element
     int threadgroupSize = 256;
-    int numThreadgroups = (N + outputsPerTG - 1) / outputsPerTG;
-
+    int numThreadgroups = (totalElements + threadgroupSize - 1) / threadgroupSize;
     MTLSize threadgroups = MTLSizeMake(numThreadgroups, 1, 1);
     MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-
     [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
+
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matmul_q4_0_batched_f32_offset(void* queuePtr, void* pipelinePtr,
-                                           void* A, uint64_t aOff,
-                                           void* B,
-                                           void* C, uint64_t cOff,
-                                           int M, int N, int K) {
+void metal_add_rmsnorm_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* residual, uint64_t residualOff, void* weight, uint64_t weightOff, void* out, uint64_t outOff, int batchSize, int dim, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -12533,256 +12109,9 @@ void metal_matmul_q4_0_batched_f32_offset(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:aOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:cOff atIndex:2];
-    [encoder setBytes:&M length:sizeof(M) atIndex:3];
-    [encoder setBytes:&N length:sizeof(N) atIndex:4];
-    [encoder setBytes:&K length:sizeof(K) atIndex:5];
-    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
-
-    MTLSize threadgroups = MTLSizeMake(N, M, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-void metal_matmul_q4_0_simdgroup_f32_offset(void* queuePtr, void* pipelinePtr,
-                                             void* A, uint64_t aOff,
-                                             void* B,
-                                             void* C, uint64_t cOff,
-                                             int M, int N, int K) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    int TILE_M = 32;
-    int TILE_N = 64;
-    int TILE_K = 32;   // 1 Q4_0 block per K-tile
-    int threadgroupSize = 128;  // 4 simdgroups
-
-    // Blocked 8×8 layout, half-precision A and B tiles
-    int sharedMemA = TILE_M * TILE_K * 2;  // 32×32×2 = 2048 bytes (half)
-    int sharedMemB = TILE_N * TILE_K * 2;  // 64×32×2 = 4096 bytes (half)
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:aOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:cOff atIndex:2];
-    [encoder setBytes:&M length:sizeof(M) atIndex:3];
-    [encoder setBytes:&N length:sizeof(N) atIndex:4];
-    [encoder setBytes:&K length:sizeof(K) atIndex:5];
-    [encoder setThreadgroupMemoryLength:sharedMemA atIndex:0];
-    [encoder setThreadgroupMemoryLength:sharedMemB atIndex:1];
-
-    int tilesN = (N + TILE_N - 1) / TILE_N;
-    int tilesM = (M + TILE_M - 1) / TILE_M;
-    MTLSize threadgroups = MTLSizeMake(tilesN, tilesM, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-void metal_matvec_q4_0_transposed_f32_offset(void* queuePtr, void* pipelinePtr,
-                                              void* A, uint64_t aOff,
-                                              void* B,
-                                              void* C, uint64_t cOff,
-                                              int N, int K) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:aOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:cOff atIndex:2];
-    [encoder setBytes:&N length:sizeof(N) atIndex:3];
-    [encoder setBytes:&K length:sizeof(K) atIndex:4];
-
-    MTLSize threadgroupSize = MTLSizeMake(
-        MIN(pipeline.maxTotalThreadsPerThreadgroup, (NSUInteger)N), 1, 1);
-    MTLSize threadgroups = MTLSizeMake(
-        ((NSUInteger)N + threadgroupSize.width - 1) / threadgroupSize.width, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadgroupSize];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-// --- Offset-aware RoPE ---
-// Q and K use offsets (scratch-allocated activations).
-
-void metal_rope_gqa_f32_offset(void* queuePtr, void* pipelinePtr,
-                                void* q, uint64_t qOff,
-                                void* k, uint64_t kOff,
-                                int seqLen, int numQHeads, int numKVHeads, int headDim,
-                                int startPos, int ropeDim, float theta, int ropeNeox) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)q offset:qOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)k offset:kOff atIndex:1];
-    [encoder setBytes:&seqLen length:sizeof(seqLen) atIndex:2];
-    [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:3];
-    [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:4];
-    [encoder setBytes:&headDim length:sizeof(headDim) atIndex:5];
-    [encoder setBytes:&startPos length:sizeof(startPos) atIndex:6];
-    [encoder setBytes:&ropeDim length:sizeof(ropeDim) atIndex:7];
-    [encoder setBytes:&theta length:sizeof(theta) atIndex:8];
-    [encoder setBytes:&ropeNeox length:sizeof(ropeNeox) atIndex:9];
-
-    int maxHeads = numQHeads > numKVHeads ? numQHeads : numKVHeads;
-    MTLSize threadgroupSize = MTLSizeMake(
-        MIN(pipeline.maxTotalThreadsPerThreadgroup, (NSUInteger)seqLen), 1, 1);
-    MTLSize threadgroups = MTLSizeMake(
-        ((NSUInteger)seqLen + threadgroupSize.width - 1) / threadgroupSize.width,
-        maxHeads, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadgroupSize];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-// --- Offset-aware SDPA ---
-// Q and out use offsets (scratch-allocated), K/V (KV cache) at offset 0.
-
-void metal_sdpa_decode_f32_offset(void* queuePtr, void* pipelinePtr,
-                                   void* Q, uint64_t qOff,
-                                   void* K, void* V,
-                                   void* out, uint64_t outOff,
-                                   int kvLen, int numQHeads, int numKVHeads, int headDim,
-                                   float scale, int kvHeadStride) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
-    [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
-    [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
-    [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
-    [encoder setBytes:&headDim length:sizeof(headDim) atIndex:7];
-    [encoder setBytes:&scale length:sizeof(scale) atIndex:8];
-    [encoder setBytes:&kvHeadStride length:sizeof(kvHeadStride) atIndex:9];
-
-    MTLSize threadgroupSize = MTLSizeMake(MIN(pipeline.maxTotalThreadsPerThreadgroup, (NSUInteger)numQHeads), 1, 1);
-    MTLSize threadgroups = MTLSizeMake((numQHeads + threadgroupSize.width - 1) / threadgroupSize.width, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadgroupSize];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-void metal_sdpa_flash_decode_f32_offset(void* queuePtr, void* pipelinePtr,
-                                         void* Q, uint64_t qOff,
-                                         void* K, void* V,
-                                         void* out, uint64_t outOff,
-                                         int kvLen, int numQHeads, int numKVHeads, int headDim,
-                                         float scale, int kvHeadStride) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
-    [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
-    [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
-    [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
-    [encoder setBytes:&headDim length:sizeof(headDim) atIndex:7];
-    [encoder setBytes:&scale length:sizeof(scale) atIndex:8];
-    [encoder setBytes:&kvHeadStride length:sizeof(kvHeadStride) atIndex:9];
-
-    int threadgroupSize = 256;
-    int sharedMemSize = (kvLen + 8) * sizeof(float);
-
-    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
-
-    MTLSize threadgroups = MTLSizeMake(numQHeads, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-// --- Offset-aware fused kernel variants ---
-
-void metal_matvec_q4_0_fused_rmsnorm_f32_offset(void* queuePtr, void* pipelinePtr,
-                                                  void* x, void* normWeight, void* wMat,
-                                                  void* out, uint64_t outOff,
-                                                  int n, int k, float eps) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)wMat offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
-    [encoder setBytes:&n length:sizeof(n) atIndex:4];
-    [encoder setBytes:&k length:sizeof(k) atIndex:5];
-    [encoder setBytes:&eps length:sizeof(eps) atIndex:6];
-
-    int sharedMemSize = (k + 8) * sizeof(float);
-    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
-
-    int outputsPerTG = 32;
-    int threadgroupSize = 256;
-    int numThreadgroups = (n + outputsPerTG - 1) / outputsPerTG;
-
-    MTLSize threadgroups = MTLSizeMake(numThreadgroups, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(threadgroupSize, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-void metal_add_rmsnorm_f32_offset(void* queuePtr, void* pipelinePtr,
-                                   void* x,
-                                   void* residual, uint64_t residualOff,
-                                   void* weight,
-                                   void* out, uint64_t outOff,
-                                   int batchSize, int dim, float eps) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    int threadgroupSize = 256;
-    int numWarps = (threadgroupSize + 31) / 32;
-    int sharedMemSize = numWarps * sizeof(float);
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
     [encoder setBuffer:(__bridge id<MTLBuffer>)residual offset:residualOff atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)weight offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)weight offset:weightOff atIndex:2];
     [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&dim length:sizeof(dim) atIndex:4];
     [encoder setBytes:&eps length:sizeof(eps) atIndex:5];
@@ -12795,67 +12124,134 @@ void metal_add_rmsnorm_f32_offset(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_scatter_kv_f32_offset(void* queuePtr, void* pipelinePtr,
-                                  void* src, uint64_t srcOff,
-                                  void* dst,
-                                  int newTokens, int numKVHeads, int headDim,
-                                  int maxSeqLen, int seqPos) {
+void metal_rope_f32(void* queuePtr, void* pipelinePtr, void* q, uint64_t qOff, void* k, uint64_t kOff, int batchSize, int seqLen, int numHeads, int headDim, int startPos, float theta) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
+    NSArray* buffers = @[
+        (__bridge id<MTLBuffer>)q,
+        (__bridge id<MTLBuffer>)k
+    ];
+    NSArray* offsets = @[ @(qOff), @(kOff) ];
+    NSArray* constants = @[
+        [NSData dataWithBytes:&seqLen length:sizeof(seqLen)],
+        [NSData dataWithBytes:&numHeads length:sizeof(numHeads)],
+        [NSData dataWithBytes:&headDim length:sizeof(headDim)],
+        [NSData dataWithBytes:&startPos length:sizeof(startPos)],
+        [NSData dataWithBytes:&theta length:sizeof(theta)]
+    ];
 
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)src offset:srcOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)dst offset:0 atIndex:1];
-    [encoder setBytes:&newTokens length:sizeof(newTokens) atIndex:2];
-    [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:3];
-    [encoder setBytes:&headDim length:sizeof(headDim) atIndex:4];
-    [encoder setBytes:&maxSeqLen length:sizeof(maxSeqLen) atIndex:5];
-    [encoder setBytes:&seqPos length:sizeof(seqPos) atIndex:6];
-
-    int totalElements = newTokens * numKVHeads * headDim;
-    int threadgroupSize = 256;
-    MTLSize gridSize = MTLSizeMake(totalElements, 1, 1);
-    MTLSize tgSize = MTLSizeMake(threadgroupSize, 1, 1);
-    [encoder dispatchThreads:gridSize threadsPerThreadgroup:tgSize];
-
-    finish_encode(encoder, cmdBuffer, shouldCommit);
+    dispatch_kernel(queue, pipeline, buffers, offsets, constants, MTLSizeMake(seqLen, numHeads, 1));
 }
 
-void metal_matvec_q4_0_fused_mlp_f32_offset(void* queuePtr, void* pipelinePtr,
-                                             void* x, uint64_t xOff,
-                                             void* W1, void* W3,
-                                             void* out, uint64_t outOff,
-                                             int N, int K) {
+void metal_rope_gqa_f32(void* queuePtr, void* pipelinePtr, void* q, uint64_t qOff, void* k, uint64_t kOff, int seqLen, int numQHeads, int numKVHeads, int headDim, int startPos, int ropeDim, float theta, int ropeNeox) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
+    NSArray* buffers = @[
+        (__bridge id<MTLBuffer>)q,
+        (__bridge id<MTLBuffer>)k
+    ];
+    NSArray* offsets = @[ @(qOff), @(kOff) ];
+    NSArray* constants = @[
+        [NSData dataWithBytes:&seqLen length:sizeof(seqLen)],
+        [NSData dataWithBytes:&numQHeads length:sizeof(numQHeads)],
+        [NSData dataWithBytes:&numKVHeads length:sizeof(numKVHeads)],
+        [NSData dataWithBytes:&headDim length:sizeof(headDim)],
+        [NSData dataWithBytes:&startPos length:sizeof(startPos)],
+        [NSData dataWithBytes:&ropeDim length:sizeof(ropeDim)],
+        [NSData dataWithBytes:&theta length:sizeof(theta)],
+        [NSData dataWithBytes:&ropeNeox length:sizeof(ropeNeox)]
+    ];
 
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
-    [encoder setBytes:&N length:sizeof(N) atIndex:4];
-    [encoder setBytes:&K length:sizeof(K) atIndex:5];
-
-    int outputsPerTG = 32;
-    int numThreadgroups = (N + outputsPerTG - 1) / outputsPerTG;
-    MTLSize threadgroups = MTLSizeMake(numThreadgroups, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(256, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
+    // Dispatch with max(numQHeads, numKVHeads) threads per position
+    int maxHeads = numQHeads > numKVHeads ? numQHeads : numKVHeads;
+    dispatch_kernel(queue, pipeline, buffers, offsets, constants, MTLSizeMake(seqLen, maxHeads, 1));
 }
 
-void metal_mul_f32(void* queuePtr, void* pipelinePtr,
-                   void* a, void* b, void* out, int n) {
+// RoPE with pre-computed per-dimension inverse frequencies (learned RoPE scaling, Gemma 2)
+void metal_rope_gqa_scaled_f32(void* queuePtr, void* pipelinePtr, void* q, uint64_t qOff, void* k, uint64_t kOff, void* freqs, uint64_t freqsOff, int seqLen, int numQHeads, int numKVHeads, int headDim, int startPos, int ropeNeox) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    NSArray* buffers = @[
+        (__bridge id<MTLBuffer>)q,
+        (__bridge id<MTLBuffer>)k,
+        (__bridge id<MTLBuffer>)freqs
+    ];
+    NSArray* offsets = @[ @(qOff), @(kOff), @(freqsOff) ];
+    NSArray* constants = @[
+        [NSData dataWithBytes:&seqLen length:sizeof(seqLen)],
+        [NSData dataWithBytes:&numQHeads length:sizeof(numQHeads)],
+        [NSData dataWithBytes:&numKVHeads length:sizeof(numKVHeads)],
+        [NSData dataWithBytes:&headDim length:sizeof(headDim)],
+        [NSData dataWithBytes:&startPos length:sizeof(startPos)],
+        [NSData dataWithBytes:&ropeNeox length:sizeof(ropeNeox)]
+    ];
+
+    int maxHeads = numQHeads > numKVHeads ? numQHeads : numKVHeads;
+    dispatch_kernel(queue, pipeline, buffers, offsets, constants, MTLSizeMake(seqLen, maxHeads, 1));
+}
+
+void metal_softmax_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* out, uint64_t outOff, int batchSize, int dim) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    NSArray* buffers = @[
+        (__bridge id<MTLBuffer>)x,
+        (__bridge id<MTLBuffer>)out
+    ];
+    NSArray* offsets = @[ @(xOff), @(outOff) ];
+    NSArray* constants = @[
+        [NSData dataWithBytes:&dim length:sizeof(dim)]
+    ];
+
+    dispatch_kernel(queue, pipeline, buffers, offsets, constants, MTLSizeMake(batchSize, 1, 1));
+}
+
+void metal_silu_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* out, uint64_t outOff, int n) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    NSArray* buffers = @[
+        (__bridge id<MTLBuffer>)x,
+        (__bridge id<MTLBuffer>)out
+    ];
+    NSArray* offsets = @[ @(xOff), @(outOff) ];
+
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
+}
+
+// Fused SiLU+Mul: out = silu(gate) * up
+void metal_silu_mul_f32(void* queuePtr, void* pipelinePtr, void* gate, uint64_t gateOff, void* up, uint64_t upOff, void* out, uint64_t outOff, int n) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    NSArray* buffers = @[
+        (__bridge id<MTLBuffer>)gate,
+        (__bridge id<MTLBuffer>)up,
+        (__bridge id<MTLBuffer>)out
+    ];
+    NSArray* offsets = @[ @(gateOff), @(upOff), @(outOff) ];
+
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
+}
+
+void metal_silu_mul_f32_to_f16(void* queuePtr, void* pipelinePtr, void* gate, uint64_t gateOff, void* up, uint64_t upOff, void* out, uint64_t outOff, int n) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    NSArray* buffers = @[
+        (__bridge id<MTLBuffer>)gate,
+        (__bridge id<MTLBuffer>)up,
+        (__bridge id<MTLBuffer>)out
+    ];
+    NSArray* offsets = @[ @(gateOff), @(upOff), @(outOff) ];
+
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
+}
+
+void metal_add_f32(void* queuePtr, void* pipelinePtr, void* a, uint64_t aOff, void* b, uint64_t bOff, void* out, uint64_t outOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -12864,8 +12260,69 @@ void metal_mul_f32(void* queuePtr, void* pipelinePtr,
         (__bridge id<MTLBuffer>)b,
         (__bridge id<MTLBuffer>)out
     ];
+    NSArray* offsets = @[ @(aOff), @(bOff), @(outOff) ];
 
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
+}
+
+// Offset-aware variants: operate on sub-regions of shared MTLBuffers.
+// These enable scratch-allocated tensors to be used without separate buffer objects.
+
+
+
+
+
+
+
+// --- Offset-aware Q4_0 matmul variants ---
+// A and C use offsets (scratch-allocated activations), B (weights) always offset 0.
+
+
+
+// Q4_0 NR2 matvec offset-aware: 16 outputs per threadgroup (2 per simdgroup)
+// A and C use offsets (scratch-allocated), B (weights) always at offset 0.
+
+
+
+
+
+
+
+
+// --- Offset-aware RoPE ---
+// Q and K use offsets (scratch-allocated activations).
+
+
+
+// --- Offset-aware SDPA ---
+// Q and out use offsets (scratch-allocated), K/V (KV cache) at offset 0.
+
+
+
+
+
+// --- Offset-aware fused kernel variants ---
+
+
+
+
+
+
+
+
+
+void metal_mul_f32(void* queuePtr, void* pipelinePtr, void* a, uint64_t aOff, void* b, uint64_t bOff, void* out, uint64_t outOff, int n) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    NSArray* buffers = @[
+        (__bridge id<MTLBuffer>)a,
+        (__bridge id<MTLBuffer>)b,
+        (__bridge id<MTLBuffer>)out
+    ];
+    NSArray* offsets = @[ @(aOff), @(bOff), @(outOff) ];
+
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
 }
 
 // Deinterleave QKV: split fused [M, qkvDim] output into separate Q, K, V buffers.
@@ -12940,8 +12397,7 @@ void metal_deinterleave_2way_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // Argmax: find index of maximum value (GPU-side greedy sampling)
-void metal_argmax_f32(void* queuePtr, void* pipelinePtr,
-                       void* input, void* result, int N) {
+void metal_argmax_f32(void* queuePtr, void* pipelinePtr, void* input, uint64_t inputOff, void* result, uint64_t resultOff, int N) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -12950,8 +12406,8 @@ void metal_argmax_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)input offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)result offset:0 atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)input offset:inputOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)result offset:resultOff atIndex:1];
     [encoder setBytes:&N length:sizeof(N) atIndex:2];
 
     // Use 256 threads for reduction
@@ -13000,16 +12456,16 @@ void metal_copy_buffer_compute(void* queuePtr, void* pipelinePtr,
 // Training Kernel C Dispatch Functions
 // =============================================================================
 
-void metal_relu_inplace_f32(void* queuePtr, void* pipelinePtr, void* x, int n) {
+void metal_relu_inplace_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
     NSArray* buffers = @[(__bridge id<MTLBuffer>)x];
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
+    NSArray* offsets = @[ @(xOff) ];
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
 }
 
-void metal_relu_backward_f32(void* queuePtr, void* pipelinePtr,
-                             void* x, void* dx, int n) {
+void metal_relu_backward_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* dx, uint64_t dxOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13017,12 +12473,11 @@ void metal_relu_backward_f32(void* queuePtr, void* pipelinePtr,
         (__bridge id<MTLBuffer>)x,
         (__bridge id<MTLBuffer>)dx
     ];
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
+    NSArray* offsets = @[ @(xOff), @(dxOff) ];
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
 }
 
-void metal_batched_outer_product_f32(void* queuePtr, void* pipelinePtr,
-                                     void* A, void* B, void* C,
-                                     int batch, int M, int N) {
+void metal_batched_outer_product_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int batch, int M, int N) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13031,6 +12486,7 @@ void metal_batched_outer_product_f32(void* queuePtr, void* pipelinePtr,
         (__bridge id<MTLBuffer>)B,
         (__bridge id<MTLBuffer>)C
     ];
+    NSArray* offsets = @[ @(AOff), @(BOff), @(COff) ];
 
     NSArray* params = @[
         [NSData dataWithBytes:&batch length:sizeof(batch)],
@@ -13038,11 +12494,10 @@ void metal_batched_outer_product_f32(void* queuePtr, void* pipelinePtr,
         [NSData dataWithBytes:&N length:sizeof(N)]
     ];
     // Grid is [N, M] to cover all output elements
-    dispatch_kernel(queue, pipeline, buffers, params, MTLSizeMake(N, M, 1));
+    dispatch_kernel(queue, pipeline, buffers, offsets, params, MTLSizeMake(N, M, 1));
 }
 
-void metal_sgd_update_f32(void* queuePtr, void* pipelinePtr,
-                          void* w, void* grad, float lr, float weightDecay, int n) {
+void metal_sgd_update_f32(void* queuePtr, void* pipelinePtr, void* w, uint64_t wOff, void* grad, uint64_t gradOff, float lr, float weightDecay, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13050,29 +12505,30 @@ void metal_sgd_update_f32(void* queuePtr, void* pipelinePtr,
         (__bridge id<MTLBuffer>)w,
         (__bridge id<MTLBuffer>)grad
     ];
+    NSArray* offsets = @[ @(wOff), @(gradOff) ];
 
     NSArray* constants = @[
         [NSData dataWithBytes:&lr length:sizeof(lr)],
         [NSData dataWithBytes:&weightDecay length:sizeof(weightDecay)]
     ];
 
-    dispatch_kernel(queue, pipeline, buffers, constants, MTLSizeMake(n, 1, 1));
+    dispatch_kernel(queue, pipeline, buffers, offsets, constants, MTLSizeMake(n, 1, 1));
 }
 
-void metal_zero_f32(void* queuePtr, void* pipelinePtr, void* x, int n) {
+void metal_zero_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
     NSArray* buffers = @[(__bridge id<MTLBuffer>)x];
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
+    NSArray* offsets = @[ @(xOff) ];
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
 }
 
 // =============================================================================
 // FP16 (Half-Precision) C Dispatch Functions
 // =============================================================================
 
-void metal_add_f16(void* queuePtr, void* pipelinePtr,
-                   void* a, void* b, void* out, int n) {
+void metal_add_f16(void* queuePtr, void* pipelinePtr, void* a, uint64_t aOff, void* b, uint64_t bOff, void* out, uint64_t outOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13081,12 +12537,12 @@ void metal_add_f16(void* queuePtr, void* pipelinePtr,
         (__bridge id<MTLBuffer>)b,
         (__bridge id<MTLBuffer>)out
     ];
+    NSArray* offsets = @[ @(aOff), @(bOff), @(outOff) ];
 
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
 }
 
-void metal_mul_f16(void* queuePtr, void* pipelinePtr,
-                   void* a, void* b, void* out, int n) {
+void metal_mul_f16(void* queuePtr, void* pipelinePtr, void* a, uint64_t aOff, void* b, uint64_t bOff, void* out, uint64_t outOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13095,12 +12551,12 @@ void metal_mul_f16(void* queuePtr, void* pipelinePtr,
         (__bridge id<MTLBuffer>)b,
         (__bridge id<MTLBuffer>)out
     ];
+    NSArray* offsets = @[ @(aOff), @(bOff), @(outOff) ];
 
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
 }
 
-void metal_silu_f16(void* queuePtr, void* pipelinePtr,
-                    void* x, void* out, int n) {
+void metal_silu_f16(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* out, uint64_t outOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13108,12 +12564,12 @@ void metal_silu_f16(void* queuePtr, void* pipelinePtr,
         (__bridge id<MTLBuffer>)x,
         (__bridge id<MTLBuffer>)out
     ];
+    NSArray* offsets = @[ @(xOff), @(outOff) ];
 
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
 }
 
-void metal_silu_mul_f16(void* queuePtr, void* pipelinePtr,
-                        void* gate, void* up, void* out, int n) {
+void metal_silu_mul_f16(void* queuePtr, void* pipelinePtr, void* gate, uint64_t gateOff, void* up, uint64_t upOff, void* out, uint64_t outOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13122,12 +12578,12 @@ void metal_silu_mul_f16(void* queuePtr, void* pipelinePtr,
         (__bridge id<MTLBuffer>)up,
         (__bridge id<MTLBuffer>)out
     ];
+    NSArray* offsets = @[ @(gateOff), @(upOff), @(outOff) ];
 
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
 }
 
-void metal_convert_f32_to_f16(void* queuePtr, void* pipelinePtr,
-                               void* in, void* out, int n) {
+void metal_convert_f32_to_f16(void* queuePtr, void* pipelinePtr, void* in, uint64_t inOff, void* out, uint64_t outOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13135,12 +12591,12 @@ void metal_convert_f32_to_f16(void* queuePtr, void* pipelinePtr,
         (__bridge id<MTLBuffer>)in,
         (__bridge id<MTLBuffer>)out
     ];
+    NSArray* offsets = @[ @(inOff), @(outOff) ];
 
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
 }
 
-void metal_convert_f16_to_f32(void* queuePtr, void* pipelinePtr,
-                               void* in, void* out, int n) {
+void metal_convert_f16_to_f32(void* queuePtr, void* pipelinePtr, void* in, uint64_t inOff, void* out, uint64_t outOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13148,62 +12604,19 @@ void metal_convert_f16_to_f32(void* queuePtr, void* pipelinePtr,
         (__bridge id<MTLBuffer>)in,
         (__bridge id<MTLBuffer>)out
     ];
+    NSArray* offsets = @[ @(inOff), @(outOff) ];
 
-    dispatch_kernel(queue, pipeline, buffers, @[], MTLSizeMake(n, 1, 1));
+    dispatch_kernel(queue, pipeline, buffers, offsets, @[], MTLSizeMake(n, 1, 1));
 }
 
 // Offset-aware FP32 to FP16 conversion for scratch-allocated buffers.
-void metal_convert_f32_to_f16_offset(void* queuePtr, void* pipelinePtr,
-                                      void* in, uint64_t inOff,
-                                      void* out, uint64_t outOff, int n) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)in offset:inOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:1];
-
-    MTLSize threadgroupSize = MTLSizeMake(
-        MIN(pipeline.maxTotalThreadsPerThreadgroup, (NSUInteger)n), 1, 1);
-    MTLSize threadgroups = MTLSizeMake(
-        ((NSUInteger)n + threadgroupSize.width - 1) / threadgroupSize.width, 1, 1);
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadgroupSize];
-
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
 
 // Offset-aware FP16 to FP32 conversion for scratch-allocated buffers.
-void metal_convert_f16_to_f32_offset(void* queuePtr, void* pipelinePtr,
-                                      void* in, uint64_t inOff,
-                                      void* out, uint64_t outOff, int n) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)in offset:inOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:1];
-
-    MTLSize threadgroupSize = MTLSizeMake(
-        MIN(pipeline.maxTotalThreadsPerThreadgroup, (NSUInteger)n), 1, 1);
-    MTLSize threadgroups = MTLSizeMake(
-        ((NSUInteger)n + threadgroupSize.width - 1) / threadgroupSize.width, 1, 1);
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadgroupSize];
-
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
 
 // KV Cache scatter: transpose from [newTokens, numKVHeads, headDim] to [numKVHeads, maxSeqLen, headDim]
-void metal_scatter_kv_f16(void* queuePtr, void* pipelinePtr,
-                           void* src, void* dst,
-                           int newTokens, int numKVHeads, int headDim, int maxSeqLen, int seqPos) {
+void metal_scatter_kv_f16(void* queuePtr, void* pipelinePtr, void* src, uint64_t srcOff, void* dst, uint64_t dstOff, int newTokens, int numKVHeads, int headDim, int maxSeqLen, int seqPos) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13212,8 +12625,8 @@ void metal_scatter_kv_f16(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)src offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)dst offset:0 atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)src offset:srcOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)dst offset:dstOff atIndex:1];
     [encoder setBytes:&newTokens length:sizeof(newTokens) atIndex:2];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:3];
     [encoder setBytes:&headDim length:sizeof(headDim) atIndex:4];
@@ -13229,9 +12642,7 @@ void metal_scatter_kv_f16(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_scatter_kv_f32(void* queuePtr, void* pipelinePtr,
-                           void* src, void* dst,
-                           int newTokens, int numKVHeads, int headDim, int maxSeqLen, int seqPos) {
+void metal_scatter_kv_f32(void* queuePtr, void* pipelinePtr, void* src, uint64_t srcOff, void* dst, uint64_t dstOff, int newTokens, int numKVHeads, int headDim, int maxSeqLen, int seqPos) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13240,8 +12651,8 @@ void metal_scatter_kv_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)src offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)dst offset:0 atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)src offset:srcOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)dst offset:dstOff atIndex:1];
     [encoder setBytes:&newTokens length:sizeof(newTokens) atIndex:2];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:3];
     [encoder setBytes:&headDim length:sizeof(headDim) atIndex:4];
@@ -13258,7 +12669,7 @@ void metal_scatter_kv_f32(void* queuePtr, void* pipelinePtr,
 }
 
 void metal_scatter_kv_f32_to_f16(void* queuePtr, void* pipelinePtr,
-                                  void* src, void* dst,
+                                  void* src, uint64_t srcOff, void* dst, uint64_t dstOff,
                                   int newTokens, int numKVHeads, int headDim, int maxSeqLen, int seqPos) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
@@ -13268,8 +12679,8 @@ void metal_scatter_kv_f32_to_f16(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)src offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)dst offset:0 atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)src offset:srcOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)dst offset:dstOff atIndex:1];
     [encoder setBytes:&newTokens length:sizeof(newTokens) atIndex:2];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:3];
     [encoder setBytes:&headDim length:sizeof(headDim) atIndex:4];
@@ -13286,10 +12697,7 @@ void metal_scatter_kv_f32_to_f16(void* queuePtr, void* pipelinePtr,
 }
 
 // Fused K+V scatter: scatter both K and V into caches in a single dispatch.
-void metal_scatter_kv_f16_fused(void* queuePtr, void* pipelinePtr,
-                                void* srcK, void* dstK,
-                                void* srcV, void* dstV,
-                                int newTokens, int numKVHeads, int headDim, int maxSeqLen, int seqPos) {
+void metal_scatter_kv_f16_fused(void* queuePtr, void* pipelinePtr, void* srcK, uint64_t srcKOff, void* dstK, uint64_t dstKOff, void* srcV, uint64_t srcVOff, void* dstV, uint64_t dstVOff, int newTokens, int numKVHeads, int headDim, int maxSeqLen, int seqPos) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13298,10 +12706,10 @@ void metal_scatter_kv_f16_fused(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)srcK offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)dstK offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)srcV offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)dstV offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)srcK offset:srcKOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)dstK offset:dstKOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)srcV offset:srcVOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)dstV offset:dstVOff atIndex:3];
     [encoder setBytes:&newTokens length:sizeof(newTokens) atIndex:4];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:5];
     [encoder setBytes:&headDim length:sizeof(headDim) atIndex:6];
@@ -13319,12 +12727,7 @@ void metal_scatter_kv_f16_fused(void* queuePtr, void* pipelinePtr,
 
 // Fused RoPE + KV Scatter for FP16 decode (M=1).
 // Replaces separate RoPE + ScatterKV dispatches with a single dispatch.
-void metal_rope_scatter_kv_f16(void* queuePtr, void* pipelinePtr,
-                                void* q, void* srcK, void* dstK,
-                                void* srcV, void* dstV,
-                                int numQHeads, int numKVHeads, int headDim,
-                                int startPos, int ropeDim, float theta,
-                                int maxSeqLen, int seqPos) {
+void metal_rope_scatter_kv_f16(void* queuePtr, void* pipelinePtr, void* q, uint64_t qOff, void* srcK, uint64_t srcKOff, void* dstK, uint64_t dstKOff, void* srcV, uint64_t srcVOff, void* dstV, uint64_t dstVOff, int numQHeads, int numKVHeads, int headDim, int startPos, int ropeDim, float theta, int maxSeqLen, int seqPos) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13333,11 +12736,11 @@ void metal_rope_scatter_kv_f16(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)srcK offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)dstK offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)srcV offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)dstV offset:0 atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)srcK offset:srcKOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)dstK offset:dstKOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)srcV offset:srcVOff atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)dstV offset:dstVOff atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
     [encoder setBytes:&headDim length:sizeof(headDim) atIndex:7];
@@ -13358,7 +12761,9 @@ void metal_rope_scatter_kv_f16(void* queuePtr, void* pipelinePtr,
 // MatVec Q4_0 v2 with FP16 activation input, FP32 output.
 // Eliminates separate ConvertF16ToF32 dispatch.
 void metal_matvec_q4_0_v2_f16in_f32(void* queuePtr, void* pipelinePtr,
-                                     void* A, void* B, void* C,
+                                     void* A, uint64_t aOff,
+                                     void* B, uint64_t bOff,
+                                     void* C, uint64_t cOff,
                                      int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
@@ -13368,9 +12773,9 @@ void metal_matvec_q4_0_v2_f16in_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:aOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:bOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:cOff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -13387,9 +12792,7 @@ void metal_matvec_q4_0_v2_f16in_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // MatVec Q4_0 v2 with F16 input and add-to-output.
-void metal_matvec_q4_0_v2_f16in_add_f32(void* queuePtr, void* pipelinePtr,
-                                         void* A, void* B, void* C,
-                                         int N, int K) {
+void metal_matvec_q4_0_v2_f16in_add_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13398,9 +12801,9 @@ void metal_matvec_q4_0_v2_f16in_add_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -13418,7 +12821,9 @@ void metal_matvec_q4_0_v2_f16in_add_f32(void* queuePtr, void* pipelinePtr,
 
 // MatVec Q4_0 v2 with add-to-output (fuses W2 + residual add).
 void metal_matvec_q4_0_v2_add_f32(void* queuePtr, void* pipelinePtr,
-                                   void* A, void* B, void* C,
+                                   void* A, uint64_t aOff,
+                                   void* B, uint64_t bOff,
+                                   void* C, uint64_t cOff,
                                    int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
@@ -13428,9 +12833,9 @@ void metal_matvec_q4_0_v2_add_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:aOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:bOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:cOff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -13447,9 +12852,7 @@ void metal_matvec_q4_0_v2_add_f32(void* queuePtr, void* pipelinePtr,
 
 // W2+Add2+Residual: C[i] = C[i] + residual[i] + (A @ B^T)[i]
 // Adds both the W2 matvec result AND a deferred attention residual to x.
-void metal_matvec_q4_0_v2_add2_f32(void* queuePtr, void* pipelinePtr,
-                                    void* A, void* B, void* C, void* residual,
-                                    int N, int K) {
+void metal_matvec_q4_0_v2_add2_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, void* residual, uint64_t residualOff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13458,42 +12861,9 @@ void metal_matvec_q4_0_v2_add2_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)residual offset:0 atIndex:3];
-    [encoder setBytes:&N length:sizeof(N) atIndex:4];
-    [encoder setBytes:&K length:sizeof(K) atIndex:5];
-
-    int nsg = 2;
-    int nr0 = 4;
-    int rows_per_tg = nsg * nr0;
-    int numThreadgroups = (N + rows_per_tg - 1) / rows_per_tg;
-    MTLSize threadgroups = MTLSizeMake(numThreadgroups, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(64, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-// Offset variant for scratch-allocated buffers
-void metal_matvec_q4_0_v2_add2_f32_offset(void* queuePtr, void* pipelinePtr,
-                                            void* A, uint64_t aOff,
-                                            void* B,
-                                            void* C, uint64_t cOff,
-                                            void* residual, uint64_t residualOff,
-                                            int N, int K) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:aOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:cOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBuffer:(__bridge id<MTLBuffer>)residual offset:residualOff atIndex:3];
     [encoder setBytes:&N length:sizeof(N) atIndex:4];
     [encoder setBytes:&K length:sizeof(K) atIndex:5];
@@ -13509,11 +12879,10 @@ void metal_matvec_q4_0_v2_add2_f32_offset(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_reshape_paged_kv_f32(void* queuePtr, void* pipelinePtr,
-                                void* src, void* dstBase,
-                                void* pageTable,
-                                void* blockOffsets,
-                                int numTokens, int numKVHeads, int headDim, int blockSize, int isValue) {
+// Offset variant for scratch-allocated buffers
+
+
+void metal_reshape_paged_kv_f32(void* queuePtr, void* pipelinePtr, void* src, uint64_t srcOff, void* dstBase, uint64_t dstBaseOff, void* pageTable, uint64_t pageTableOff, void* blockOffsets, uint64_t blockOffsetsOff, int numTokens, int numKVHeads, int headDim, int blockSize, int isValue) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13522,10 +12891,10 @@ void metal_reshape_paged_kv_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)src offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)dstBase offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)pageTable offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)blockOffsets offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)src offset:srcOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)dstBase offset:dstBaseOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)pageTable offset:pageTableOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)blockOffsets offset:blockOffsetsOff atIndex:3];
     [encoder setBytes:&numTokens length:sizeof(numTokens) atIndex:4];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:5];
     [encoder setBytes:&headDim length:sizeof(headDim) atIndex:6];
@@ -13544,11 +12913,7 @@ void metal_reshape_paged_kv_f32(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_sdpa_paged_decode_f32(void* queuePtr, void* pipelinePtr,
-                                  void* Q, void* kvPool, void* blockTable, void* out,
-                                  int numBlocks, int blockSize,
-                                  int numQHeads, int numKVHeads, int headDim,
-                                  float scale, int tokensInLastBlock) {
+void metal_sdpa_paged_decode_f32(void* queuePtr, void* pipelinePtr, void* Q, uint64_t QOff, void* kvPool, uint64_t kvPoolOff, void* blockTable, uint64_t blockTableOff, void* out, uint64_t outOff, int numBlocks, int blockSize, int numQHeads, int numKVHeads, int headDim, float scale, int tokensInLastBlock) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13557,10 +12922,10 @@ void metal_sdpa_paged_decode_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)kvPool offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)blockTable offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:QOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)kvPool offset:kvPoolOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)blockTable offset:blockTableOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&numBlocks length:sizeof(numBlocks) atIndex:4];
     [encoder setBytes:&blockSize length:sizeof(blockSize) atIndex:5];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:6];
@@ -13584,8 +12949,7 @@ void metal_sdpa_paged_decode_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // Q8_0 Quantization dispatch functions
-void metal_quantize_f32_to_q8_0(void* queuePtr, void* pipelinePtr,
-                                 void* in, void* out, int n) {
+void metal_quantize_f32_to_q8_0(void* queuePtr, void* pipelinePtr, void* in, uint64_t inOff, void* out, uint64_t outOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13594,8 +12958,8 @@ void metal_quantize_f32_to_q8_0(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)in offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)in offset:inOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:1];
     [encoder setBytes:&n length:sizeof(n) atIndex:2];
 
     // One threadgroup per Q8_0 block (32 elements)
@@ -13607,8 +12971,7 @@ void metal_quantize_f32_to_q8_0(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_dequantize_q8_0_to_f32(void* queuePtr, void* pipelinePtr,
-                                   void* in, void* out, int n) {
+void metal_dequantize_q8_0_to_f32(void* queuePtr, void* pipelinePtr, void* in, uint64_t inOff, void* out, uint64_t outOff, int n) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13617,8 +12980,8 @@ void metal_dequantize_q8_0_to_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)in offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)in offset:inOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:1];
     [encoder setBytes:&n length:sizeof(n) atIndex:2];
 
     // 256 threads per threadgroup, each thread handles one element
@@ -13632,7 +12995,7 @@ void metal_dequantize_q8_0_to_f32(void* queuePtr, void* pipelinePtr,
 }
 
 void metal_sdpa_decode_q8_0(void* queuePtr, void* pipelinePtr,
-                             void* Q, void* K, void* V, void* out,
+                             void* Q, uint64_t qOff, void* K, uint64_t kOff, void* V, uint64_t vOff, void* out, uint64_t outOff,
                              int kvLen, int numQHeads, int numKVHeads, int headDim,
                              float scale) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
@@ -13643,10 +13006,10 @@ void metal_sdpa_decode_q8_0(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:kOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:vOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -13666,7 +13029,7 @@ void metal_sdpa_decode_q8_0(void* queuePtr, void* pipelinePtr,
 }
 
 void metal_matvec_q4_0_f16(void* queuePtr, void* pipelinePtr,
-                            void* A, void* B, void* C,
+                            void* A, uint64_t aOff, void* B, uint64_t bOff, void* C, uint64_t cOff,
                             int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
@@ -13676,9 +13039,9 @@ void metal_matvec_q4_0_f16(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:aOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:bOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:cOff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -13697,7 +13060,7 @@ void metal_matvec_q4_0_f16(void* queuePtr, void* pipelinePtr,
 // Flash Attention SDPA decode for FP16 KV cache
 // Uses split-KV across simdgroups with online softmax. Shared memory: O(headDim).
 void metal_sdpa_flash_decode_f16(void* queuePtr, void* pipelinePtr,
-                                  void* Q, void* K, void* V, void* out,
+                                  void* Q, uint64_t qOff, void* K, uint64_t kOff, void* V, uint64_t vOff, void* out, uint64_t outOff,
                                   int kvLen, int numQHeads, int numKVHeads, int headDim,
                                   float scale, int kvHeadStride) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
@@ -13708,10 +13071,10 @@ void metal_sdpa_flash_decode_f16(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:kOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:vOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -13736,10 +13099,7 @@ void metal_sdpa_flash_decode_f16(void* queuePtr, void* pipelinePtr,
 // Chunk-based Flash Attention SDPA decode for FP16 KV cache (v3)
 // Same signature as v1 but uses chunk-based processing (C=32) with separated Q·K/V phases.
 // Higher ILP from 32 independent loads per chunk. Same shared memory layout as v1.
-void metal_sdpa_flash_decode_f16_v3(void* queuePtr, void* pipelinePtr,
-                                     void* Q, void* K, void* V, void* out,
-                                     int kvLen, int numQHeads, int numKVHeads, int headDim,
-                                     float scale, int kvHeadStride) {
+void metal_sdpa_flash_decode_f16_v3(void* queuePtr, void* pipelinePtr, void* Q, uint64_t QOff, void* K, uint64_t KOff, void* V, uint64_t VOff, void* out, uint64_t outOff, int kvLen, int numQHeads, int numKVHeads, int headDim, float scale, int kvHeadStride) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13748,10 +13108,10 @@ void metal_sdpa_flash_decode_f16_v3(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:QOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:KOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:VOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -13775,11 +13135,7 @@ void metal_sdpa_flash_decode_f16_v3(void* queuePtr, void* pipelinePtr,
 
 // Multi-threadgroup (NWG) Flash Attention SDPA decode for FP16 KV cache.
 // Single dispatch with N TGs per Q head. Last TG merges via atomic counter.
-void metal_sdpa_flash_decode_f16_nwg(void* queuePtr, void* pipelinePtr,
-                                      void* Q, void* K, void* V, void* out,
-                                      void* partials, void* counters,
-                                      int kvLen, int numQHeads, int numKVHeads, int headDim,
-                                      float scale, int kvHeadStride) {
+void metal_sdpa_flash_decode_f16_nwg(void* queuePtr, void* pipelinePtr, void* Q, uint64_t QOff, void* K, uint64_t KOff, void* V, uint64_t VOff, void* out, uint64_t outOff, void* partials, uint64_t partialsOff, void* counters, uint64_t countersOff, int kvLen, int numQHeads, int numKVHeads, int headDim, float scale, int kvHeadStride) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13791,19 +13147,13 @@ void metal_sdpa_flash_decode_f16_nwg(void* queuePtr, void* pipelinePtr,
     bool shouldCommit;
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
-    // Zero the atomic counters before dispatch
-    id<MTLBuffer> counterBuf = (__bridge id<MTLBuffer>)counters;
-    // Use blit encoder for zeroing — but we're in a compute encoder.
-    // Instead, we'll zero from Go before each call, or use a fill.
-    // For now, assume counters are zeroed by caller.
-
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)partials offset:0 atIndex:4];
-    [encoder setBuffer:counterBuf offset:0 atIndex:5];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:QOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:KOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:VOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)partials offset:partialsOff atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)counters offset:countersOff atIndex:5];
     [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:6];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:7];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:8];
@@ -13828,13 +13178,7 @@ void metal_sdpa_flash_decode_f16_nwg(void* queuePtr, void* pipelinePtr,
 // Tiled Flash Attention SDPA decode for FP16 KV cache (split-K approach).
 // Two-dispatch: tile kernel computes per-tile partials, merge kernel combines them.
 // Uses batch mode internally to encode both dispatches into a single command buffer.
-void metal_sdpa_flash_decode_f16_tiled(void* queuePtr,
-                                        void* tilePipelinePtr,
-                                        void* mergePipelinePtr,
-                                        void* Q, void* K, void* V, void* out,
-                                        void* partials,
-                                        int kvLen, int numQHeads, int numKVHeads, int headDim,
-                                        float scale, int kvHeadStride) {
+void metal_sdpa_flash_decode_f16_tiled(void* queuePtr, void* tilePipelinePtr, void* mergePipelinePtr, void* Q, uint64_t QOff, void* K, uint64_t KOff, void* V, uint64_t VOff, void* out, uint64_t outOff, void* partials, uint64_t partialsOff, int kvLen, int numQHeads, int numKVHeads, int headDim, float scale, int kvHeadStride) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> tilePipeline = (__bridge id<MTLComputePipelineState>)tilePipelinePtr;
     id<MTLComputePipelineState> mergePipeline = (__bridge id<MTLComputePipelineState>)mergePipelinePtr;
@@ -13848,10 +13192,10 @@ void metal_sdpa_flash_decode_f16_tiled(void* queuePtr,
 
     // === Dispatch 1: Tile kernel ===
     [encoder setComputePipelineState:tilePipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)partials offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:QOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:KOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:VOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)partials offset:partialsOff atIndex:3];
     [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -13877,8 +13221,8 @@ void metal_sdpa_flash_decode_f16_tiled(void* queuePtr,
 
     // === Dispatch 2: Merge kernel ===
     [encoder setComputePipelineState:mergePipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)partials offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)partials offset:partialsOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:1];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:2];
     [encoder setBytes:&headDim length:sizeof(headDim) atIndex:3];
     [encoder setBytes:&numTiles length:sizeof(numTiles) atIndex:4];
@@ -13890,9 +13234,7 @@ void metal_sdpa_flash_decode_f16_tiled(void* queuePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_rmsnorm_f16(void* queuePtr, void* pipelinePtr,
-                       void* x, void* weight, void* out,
-                       int batchSize, int dim, float eps) {
+void metal_rmsnorm_f16(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* weight, uint64_t weightOff, void* out, uint64_t outOff, int batchSize, int dim, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -13901,9 +13243,9 @@ void metal_rmsnorm_f16(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)weight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)weight offset:weightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:2];
     [encoder setBytes:&dim length:sizeof(int) atIndex:3];
     [encoder setBytes:&eps length:sizeof(float) atIndex:4];
 
@@ -13920,7 +13262,7 @@ void metal_rmsnorm_f16(void* queuePtr, void* pipelinePtr,
 }
 
 void metal_sdpa_decode_f16(void* queuePtr, void* pipelinePtr,
-                            void* Q, void* K, void* V, void* out,
+                            void* Q, uint64_t qOff, void* K, uint64_t kOff, void* V, uint64_t vOff, void* out, uint64_t outOff,
                             int kvLen, int numQHeads, int numKVHeads, int headDim,
                             float scale, int kvHeadStride) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
@@ -13931,10 +13273,10 @@ void metal_sdpa_decode_f16(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:kOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:vOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -13959,7 +13301,7 @@ void metal_sdpa_decode_f16(void* queuePtr, void* pipelinePtr,
 
 // Specialized SDPA for headDim=64 with vectorization and online softmax
 void metal_sdpa_decode_f16_hd64(void* queuePtr, void* pipelinePtr,
-                                 void* Q, void* K, void* V, void* out,
+                                 void* Q, uint64_t qOff, void* K, uint64_t kOff, void* V, uint64_t vOff, void* out, uint64_t outOff,
                                  int kvLen, int numQHeads, int numKVHeads,
                                  float scale, int kvHeadStride) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
@@ -13970,10 +13312,10 @@ void metal_sdpa_decode_f16_hd64(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:kOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:vOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -13991,7 +13333,7 @@ void metal_sdpa_decode_f16_hd64(void* queuePtr, void* pipelinePtr,
 
 // SIMD version: 32 threads cooperate via simd_sum for dot products
 void metal_sdpa_decode_f16_hd64_simd(void* queuePtr, void* pipelinePtr,
-                                      void* Q, void* K, void* V, void* out,
+                                      void* Q, uint64_t qOff, void* K, uint64_t kOff, void* V, uint64_t vOff, void* out, uint64_t outOff,
                                       int kvLen, int numQHeads, int numKVHeads,
                                       float scale, int kvHeadStride) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
@@ -14002,10 +13344,10 @@ void metal_sdpa_decode_f16_hd64_simd(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:kOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:vOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -14025,7 +13367,10 @@ void metal_sdpa_decode_f16_hd64_simd(void* queuePtr, void* pipelinePtr,
 }
 
 void metal_flash_attention_2_f16(void* queuePtr, void* pipelinePtr,
-                                  void* Q, void* K, void* V, void* out,
+                                  void* Q, uint64_t qOff,
+                                  void* K, uint64_t kOff,
+                                  void* V, uint64_t vOff,
+                                  void* out, uint64_t outOff,
                                   int seqLen, int numQHeads, int numKVHeads, int headDim,
                                   float scale) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
@@ -14036,10 +13381,10 @@ void metal_flash_attention_2_f16(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:kOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:vOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&seqLen length:sizeof(seqLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -14063,9 +13408,7 @@ void metal_flash_attention_2_f16(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_embedding_f32(void* queuePtr,
-                         void* tokensPtr, void* tablePtr, void* outPtr,
-                         int numTokens, int vocabSize, int dim) {
+void metal_embedding_f32(void* queuePtr, void* tokensPtr, uint64_t tokensOff, void* tablePtr, uint64_t tableOff, void* outPtr, uint64_t outOff, int numTokens, int vocabSize, int dim) {
     // For embedding, we use a simple CPU copy (each buffer is standalone)
     id<MTLBuffer> tokensBuf = (__bridge id<MTLBuffer>)tokensPtr;
     id<MTLBuffer> tableBuf = (__bridge id<MTLBuffer>)tablePtr;
@@ -14084,7 +13427,10 @@ void metal_embedding_f32(void* queuePtr,
 }
 
 void metal_sdpa_decode_f32(void* queuePtr, void* pipelinePtr,
-                           void* Q, void* K, void* V, void* out,
+                           void* Q, uint64_t qOff,
+                           void* K, uint64_t kOff,
+                           void* V, uint64_t vOff,
+                           void* out, uint64_t outOff,
                            int kvLen, int numQHeads, int numKVHeads, int headDim,
                            float scale, int kvHeadStride) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
@@ -14095,10 +13441,10 @@ void metal_sdpa_decode_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:kOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:vOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -14117,7 +13463,10 @@ void metal_sdpa_decode_f32(void* queuePtr, void* pipelinePtr,
 // Flash Decoding - parallelized SDPA for decode phase
 // Uses threadgroups with shared memory for scores and accumulation
 void metal_sdpa_flash_decode_f32(void* queuePtr, void* pipelinePtr,
-                                  void* Q, void* K, void* V, void* out,
+                                  void* Q, uint64_t qOff,
+                                  void* K, uint64_t kOff,
+                                  void* V, uint64_t vOff,
+                                  void* out, uint64_t outOff,
                                   int kvLen, int numQHeads, int numKVHeads, int headDim,
                                   float scale, int kvHeadStride) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
@@ -14128,10 +13477,10 @@ void metal_sdpa_flash_decode_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:kOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:vOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -14157,10 +13506,7 @@ void metal_sdpa_flash_decode_f32(void* queuePtr, void* pipelinePtr,
 
 // Flash Attention F32 v2: split-KV online softmax, O(headDim) shared memory.
 // Replaces the old sdpa_flash_decode_f32 which used O(kvLen) shared memory.
-void metal_sdpa_flash_decode_f32_v2(void* queuePtr, void* pipelinePtr,
-                                     void* Q, void* K, void* V, void* out,
-                                     int kvLen, int numQHeads, int numKVHeads, int headDim,
-                                     float scale, int kvHeadStride) {
+void metal_sdpa_flash_decode_f32_v2(void* queuePtr, void* pipelinePtr, void* Q, uint64_t QOff, void* K, uint64_t KOff, void* V, uint64_t VOff, void* out, uint64_t outOff, int kvLen, int numQHeads, int numKVHeads, int headDim, float scale, int kvHeadStride) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14169,10 +13515,10 @@ void metal_sdpa_flash_decode_f32_v2(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:QOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:KOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:VOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -14195,47 +13541,10 @@ void metal_sdpa_flash_decode_f32_v2(void* queuePtr, void* pipelinePtr,
 }
 
 // Flash Attention F32 v2 with offset-aware dispatch (for scratch-allocated buffers).
-void metal_sdpa_flash_decode_f32_v2_offset(void* queuePtr, void* pipelinePtr,
-                                            void* Q, uint64_t qOff,
-                                            void* K, void* V,
-                                            void* out, uint64_t outOff,
-                                            int kvLen, int numQHeads, int numKVHeads, int headDim,
-                                            float scale, int kvHeadStride) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
-    [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
-    [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
-    [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
-    [encoder setBytes:&headDim length:sizeof(headDim) atIndex:7];
-    [encoder setBytes:&scale length:sizeof(scale) atIndex:8];
-    [encoder setBytes:&kvHeadStride length:sizeof(kvHeadStride) atIndex:9];
-
-    int numSG = 8;
-    int sharedMemSize = (2 * numSG + numSG * headDim) * sizeof(float);
-    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
-
-    MTLSize threadgroups = MTLSizeMake(numQHeads, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(256, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
 
 // SDPA decode with logit soft-capping (Gemma 2)
-void metal_sdpa_softcap_decode_f32(void* queuePtr, void* pipelinePtr,
-                                    void* Q, void* K, void* V, void* out,
-                                    int kvLen, int numQHeads, int numKVHeads, int headDim,
-                                    float scale, int kvHeadStride, float softcap) {
+void metal_sdpa_softcap_decode_f32(void* queuePtr, void* pipelinePtr, void* Q, uint64_t QOff, void* K, uint64_t KOff, void* V, uint64_t VOff, void* out, uint64_t outOff, int kvLen, int numQHeads, int numKVHeads, int headDim, float scale, int kvHeadStride, float softcap) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14244,10 +13553,10 @@ void metal_sdpa_softcap_decode_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:QOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:KOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:VOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&kvLen length:sizeof(kvLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -14264,10 +13573,7 @@ void metal_sdpa_softcap_decode_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // SDPA prefill with logit soft-capping (Gemma 2)
-void metal_sdpa_softcap_prefill_f32(void* queuePtr, void* pipelinePtr,
-                                     void* Q, void* K, void* V, void* out,
-                                     int seqLen, int numQHeads, int numKVHeads, int headDim,
-                                     float scale, float softcap) {
+void metal_sdpa_softcap_prefill_f32(void* queuePtr, void* pipelinePtr, void* Q, uint64_t QOff, void* K, uint64_t KOff, void* V, uint64_t VOff, void* out, uint64_t outOff, int seqLen, int numQHeads, int numKVHeads, int headDim, float scale, float softcap) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14276,10 +13582,10 @@ void metal_sdpa_softcap_prefill_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:QOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:KOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:VOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&seqLen length:sizeof(seqLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -14300,9 +13606,7 @@ void metal_sdpa_softcap_prefill_f32(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matvec_q4_0_fused_rmsnorm_f32(void* queuePtr, void* pipelinePtr,
-                                         void* x, void* normWeight, void* wMat, void* out,
-                                         int n, int k, float eps) {
+void metal_matvec_q4_0_fused_rmsnorm_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* wMat, uint64_t wMatOff, void* out, uint64_t outOff, int n, int k, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14311,10 +13615,10 @@ void metal_matvec_q4_0_fused_rmsnorm_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)wMat offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)wMat offset:wMatOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&n length:sizeof(n) atIndex:4];
     [encoder setBytes:&k length:sizeof(k) atIndex:5];
     [encoder setBytes:&eps length:sizeof(eps) atIndex:6];
@@ -14336,9 +13640,7 @@ void metal_matvec_q4_0_fused_rmsnorm_f32(void* queuePtr, void* pipelinePtr,
 
 // Fused RMSNorm + Q4_0 MatVec with FP16 OUTPUT
 // Identical dispatch to F32 version, just uses F16 output kernel
-void metal_matvec_q4_0_fused_rmsnorm_f16_out(void* queuePtr, void* pipelinePtr,
-                                              void* x, void* normWeight, void* wMat, void* out,
-                                              int n, int k, float eps) {
+void metal_matvec_q4_0_fused_rmsnorm_f16_out(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* wMat, uint64_t wMatOff, void* out, uint64_t outOff, int n, int k, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14347,10 +13649,10 @@ void metal_matvec_q4_0_fused_rmsnorm_f16_out(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)wMat offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)wMat offset:wMatOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&n length:sizeof(n) atIndex:4];
     [encoder setBytes:&k length:sizeof(k) atIndex:5];
     [encoder setBytes:&eps length:sizeof(eps) atIndex:6];
@@ -14372,11 +13674,7 @@ void metal_matvec_q4_0_fused_rmsnorm_f16_out(void* queuePtr, void* pipelinePtr,
 
 // Fused RMSNorm + QKV FP16: single dispatch for Q, K, V projections.
 // Grid: ceil(qDim/32) + 2*ceil(kvDim/32) threadgroups.
-void metal_matvec_q4_0_fused_rmsnorm_qkv_f16(void* queuePtr, void* pipelinePtr,
-                                               void* x, void* normWeight,
-                                               void* Wq, void* Wk, void* Wv,
-                                               void* outQ, void* outK, void* outV,
-                                               int qDim, int kvDim, int K, float eps) {
+void metal_matvec_q4_0_fused_rmsnorm_qkv_f16(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* Wq, uint64_t WqOff, void* Wk, uint64_t WkOff, void* Wv, uint64_t WvOff, void* outQ, uint64_t outQOff, void* outK, uint64_t outKOff, void* outV, uint64_t outVOff, int qDim, int kvDim, int K, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14385,14 +13683,14 @@ void metal_matvec_q4_0_fused_rmsnorm_qkv_f16(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wq offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wk offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wv offset:0 atIndex:4];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)outQ offset:0 atIndex:5];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)outK offset:0 atIndex:6];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)outV offset:0 atIndex:7];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wq offset:WqOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wk offset:WkOff atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wv offset:WvOff atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)outQ offset:outQOff atIndex:5];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)outK offset:outKOff atIndex:6];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)outV offset:outVOff atIndex:7];
     [encoder setBytes:&qDim length:sizeof(qDim) atIndex:8];
     [encoder setBytes:&kvDim length:sizeof(kvDim) atIndex:9];
     [encoder setBytes:&K length:sizeof(K) atIndex:10];
@@ -14418,13 +13716,7 @@ void metal_matvec_q4_0_fused_rmsnorm_qkv_f16(void* queuePtr, void* pipelinePtr,
 // Fused RMSNorm + Q4_0 QKV + RoPE + KV Scatter (FP16 output, decode only)
 // Combines FusedQKV + RoPE + ScatterKV into a single dispatch.
 // Q: matvec → RoPE → outQ. K: matvec → RoPE → kCache. V: matvec → vCache.
-void metal_matvec_q4_0_fused_rmsnorm_qkv_rope_scatter_f16(void* queuePtr, void* pipelinePtr,
-                                                            void* x, void* normWeight,
-                                                            void* Wq, void* Wk, void* Wv,
-                                                            void* outQ, void* kCache, void* vCache,
-                                                            int qDim, int kvDim, int K, float eps,
-                                                            int headDim, int ropeDim, int startPos,
-                                                            float theta, int maxSeqLen, int seqPos) {
+void metal_matvec_q4_0_fused_rmsnorm_qkv_rope_scatter_f16(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* Wq, uint64_t WqOff, void* Wk, uint64_t WkOff, void* Wv, uint64_t WvOff, void* outQ, uint64_t outQOff, void* kCache, uint64_t kCacheOff, void* vCache, uint64_t vCacheOff, int qDim, int kvDim, int K, float eps, int headDim, int ropeDim, int startPos, float theta, int maxSeqLen, int seqPos) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14433,14 +13725,14 @@ void metal_matvec_q4_0_fused_rmsnorm_qkv_rope_scatter_f16(void* queuePtr, void* 
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wq offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wk offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wv offset:0 atIndex:4];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)outQ offset:0 atIndex:5];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)kCache offset:0 atIndex:6];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)vCache offset:0 atIndex:7];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wq offset:WqOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wk offset:WkOff atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wv offset:WvOff atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)outQ offset:outQOff atIndex:5];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)kCache offset:kCacheOff atIndex:6];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)vCache offset:vCacheOff atIndex:7];
     [encoder setBytes:&qDim length:sizeof(qDim) atIndex:8];
     [encoder setBytes:&kvDim length:sizeof(kvDim) atIndex:9];
     [encoder setBytes:&K length:sizeof(K) atIndex:10];
@@ -14471,10 +13763,7 @@ void metal_matvec_q4_0_fused_rmsnorm_qkv_rope_scatter_f16(void* queuePtr, void* 
 // RoPE for GQA with FP16 tensors
 // ropeDim: dimensions to rotate (can be < headDim for partial RoPE like Phi-2)
 // ropeNeox: 0 = LLaMA-style (interleaved pairs), 1 = NEOX-style (split pairs)
-void metal_rope_gqa_f16(void* queuePtr, void* pipelinePtr,
-                         void* q, void* k,
-                         int seqLen, int numQHeads, int numKVHeads, int headDim,
-                         int startPos, int ropeDim, float theta, int ropeNeox) {
+void metal_rope_gqa_f16(void* queuePtr, void* pipelinePtr, void* q, uint64_t qOff, void* k, uint64_t kOff, int seqLen, int numQHeads, int numKVHeads, int headDim, int startPos, int ropeDim, float theta, int ropeNeox) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14483,8 +13772,8 @@ void metal_rope_gqa_f16(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)k offset:0 atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)k offset:kOff atIndex:1];
     [encoder setBytes:&seqLen length:sizeof(seqLen) atIndex:2];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:3];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:4];
@@ -14504,9 +13793,12 @@ void metal_rope_gqa_f16(void* queuePtr, void* pipelinePtr,
 }
 
 void metal_sdpa_prefill_f32(void* queuePtr, void* pipelinePtr,
-                            void* Q, void* K, void* V, void* out,
-                            int seqLen, int numQHeads, int numKVHeads, int headDim,
-                            float scale) {
+                             void* Q, uint64_t qOff,
+                             void* K, uint64_t kOff,
+                             void* V, uint64_t vOff,
+                             void* out, uint64_t outOff,
+                             int seqLen, int numQHeads, int numKVHeads, int headDim,
+                             float scale) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14515,10 +13807,10 @@ void metal_sdpa_prefill_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:kOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:vOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&seqLen length:sizeof(seqLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -14545,7 +13837,10 @@ void metal_sdpa_prefill_f32(void* queuePtr, void* pipelinePtr,
 // Flash Attention 2 optimized dispatch
 // Uses larger tiles (64 K positions) and GQA-aware shared memory
 void metal_flash_attention_2_f32(void* queuePtr, void* pipelinePtr,
-                                  void* Q, void* K, void* V, void* out,
+                                  void* Q, uint64_t qOff,
+                                  void* K, uint64_t kOff,
+                                  void* V, uint64_t vOff,
+                                  void* out, uint64_t outOff,
                                   int seqLen, int numQHeads, int numKVHeads, int headDim,
                                   float scale) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
@@ -14556,10 +13851,10 @@ void metal_flash_attention_2_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:kOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:vOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&seqLen length:sizeof(seqLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -14589,7 +13884,10 @@ void metal_flash_attention_2_f32(void* queuePtr, void* pipelinePtr,
 // TILE_KV=32 for FP32 headDim=128 within 32KB shared memory budget.
 // Grid: (ceil(seqLen / tileQ), numKVHeads) where tileQ = max(1, 8/headsPerKV)
 void metal_flash_attention_2_v2_f32(void* queuePtr, void* pipelinePtr,
-                                     void* Q, void* K, void* V, void* out,
+                                     void* Q, uint64_t qOff,
+                                     void* K, uint64_t kOff,
+                                     void* V, uint64_t vOff,
+                                     void* out, uint64_t outOff,
                                      int seqLen, int numQHeads, int numKVHeads, int headDim,
                                      float scale) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
@@ -14600,10 +13898,10 @@ void metal_flash_attention_2_v2_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Q offset:qOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)K offset:kOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)V offset:vOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&seqLen length:sizeof(seqLen) atIndex:4];
     [encoder setBytes:&numQHeads length:sizeof(numQHeads) atIndex:5];
     [encoder setBytes:&numKVHeads length:sizeof(numKVHeads) atIndex:6];
@@ -14631,16 +13929,11 @@ void metal_flash_attention_2_v2_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // Legacy interface (kept for compatibility)
-void metal_scaled_dot_product_attention(void* queuePtr,
-                                        void* Q, void* K, void* V, void* out,
-                                        int batchSize, int numHeads, int seqLen, int headDim,
-                                        float scale, int causal) {
+void metal_scaled_dot_product_attention(void* queuePtr, void* Q, uint64_t QOff, void* K, uint64_t KOff, void* V, uint64_t VOff, void* out, uint64_t outOff, int batchSize, int numHeads, int seqLen, int headDim, float scale, int causal) {
     // Deprecated - use metal_sdpa_decode_f32 or metal_sdpa_prefill_f32 instead
 }
 
-void metal_matvec_q4_0_fused_mlp_f32(void* queuePtr, void* pipelinePtr,
-                                     void* x, void* W1, void* W3, void* out,
-                                     int N, int K) {
+void metal_matvec_q4_0_fused_mlp_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* W1, uint64_t W1Off, void* W3, uint64_t W3Off, void* out, uint64_t outOff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14649,10 +13942,10 @@ void metal_matvec_q4_0_fused_mlp_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:W1Off atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:W3Off atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&N length:sizeof(N) atIndex:4];
     [encoder setBytes:&K length:sizeof(K) atIndex:5];
 
@@ -14668,49 +13961,7 @@ void metal_matvec_q4_0_fused_mlp_f32(void* queuePtr, void* pipelinePtr,
 
 // Fused AddRMSNorm + MLP: eliminates 1 dispatch/layer
 // Non-offset variant (all buffers at offset 0)
-void metal_matvec_q4_0_fused_addrmsnorm_mlp_f32(void* queuePtr, void* pipelinePtr,
-                                                  void* x, void* woOutput, void* normWeight,
-                                                  void* W1, void* W3, void* out,
-                                                  int N, int K, float eps) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)woOutput offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:0 atIndex:4];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:5];
-    [encoder setBytes:&N length:sizeof(N) atIndex:6];
-    [encoder setBytes:&K length:sizeof(K) atIndex:7];
-    [encoder setBytes:&eps length:sizeof(eps) atIndex:8];
-
-    // FP16 shared memory: K halfs for activations + 8 floats for scratch
-    int sharedMemSize = K * sizeof(__fp16) + 8 * sizeof(float);
-    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
-
-    int outputsPerTG = 32;
-    int numThreadgroups = (N + outputsPerTG - 1) / outputsPerTG;
-    MTLSize threadgroups = MTLSizeMake(numThreadgroups, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(256, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-// Offset variant for scratch-allocated buffers
-void metal_matvec_q4_0_fused_addrmsnorm_mlp_f32_offset(void* queuePtr, void* pipelinePtr,
-                                                         void* x, uint64_t xOff,
-                                                         void* woOutput, uint64_t woOff,
-                                                         void* normWeight,
-                                                         void* W1, void* W3,
-                                                         void* out, uint64_t outOff,
-                                                         int N, int K, float eps) {
+void metal_matvec_q4_0_fused_addrmsnorm_mlp_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* woOutput, uint64_t woOutputOff, void* normWeight, uint64_t normWeightOff, void* W1, uint64_t W1Off, void* W3, uint64_t W3Off, void* out, uint64_t outOff, int N, int K, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14720,15 +13971,16 @@ void metal_matvec_q4_0_fused_addrmsnorm_mlp_f32_offset(void* queuePtr, void* pip
 
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)woOutput offset:woOff atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:0 atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)woOutput offset:woOutputOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:W1Off atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:W3Off atIndex:4];
     [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:5];
     [encoder setBytes:&N length:sizeof(N) atIndex:6];
     [encoder setBytes:&K length:sizeof(K) atIndex:7];
     [encoder setBytes:&eps length:sizeof(eps) atIndex:8];
 
+    // FP16 shared memory: K halfs for activations + 8 floats for scratch
     int sharedMemSize = K * sizeof(__fp16) + 8 * sizeof(float);
     [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
 
@@ -14741,11 +13993,11 @@ void metal_matvec_q4_0_fused_addrmsnorm_mlp_f32_offset(void* queuePtr, void* pip
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
+// Offset variant for scratch-allocated buffers
+
+
 // Fused RMSNorm + MLP gate (no residual add — used when residual is already in x).
-void metal_matvec_q4_0_fused_rmsnorm_mlp_f32(void* queuePtr, void* pipelinePtr,
-                                               void* x, void* normWeight,
-                                               void* W1, void* W3, void* out,
-                                               int N, int K, float eps) {
+void metal_matvec_q4_0_fused_rmsnorm_mlp_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* W1, uint64_t W1Off, void* W3, uint64_t W3Off, void* out, uint64_t outOff, int N, int K, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14754,11 +14006,11 @@ void metal_matvec_q4_0_fused_rmsnorm_mlp_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:W1Off atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:W3Off atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:4];
     [encoder setBytes:&N length:sizeof(N) atIndex:5];
     [encoder setBytes:&K length:sizeof(K) atIndex:6];
     [encoder setBytes:&eps length:sizeof(eps) atIndex:7];
@@ -14777,12 +14029,13 @@ void metal_matvec_q4_0_fused_rmsnorm_mlp_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // Offset variant for scratch-allocated buffers
-void metal_matvec_q4_0_fused_rmsnorm_mlp_f32_offset(void* queuePtr, void* pipelinePtr,
-                                                      void* x, uint64_t xOff,
-                                                      void* normWeight,
-                                                      void* W1, void* W3,
-                                                      void* out, uint64_t outOff,
-                                                      int N, int K, float eps) {
+
+
+// =============================================================================
+// Q4_K FUSED C DISPATCH FUNCTIONS
+// =============================================================================
+
+void metal_matvec_q4k_fused_rmsnorm_qkv_f16(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* Wq, uint64_t WqOff, void* Wk, uint64_t WkOff, void* Wv, uint64_t WvOff, void* outQ, uint64_t outQOff, void* outK, uint64_t outKOff, void* outV, uint64_t outVOff, int qDim, int kvDim, int K, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14792,51 +14045,13 @@ void metal_matvec_q4_0_fused_rmsnorm_mlp_f32_offset(void* queuePtr, void* pipeli
 
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:4];
-    [encoder setBytes:&N length:sizeof(N) atIndex:5];
-    [encoder setBytes:&K length:sizeof(K) atIndex:6];
-    [encoder setBytes:&eps length:sizeof(eps) atIndex:7];
-
-    int sharedMemSize = K * sizeof(__fp16) + 8 * sizeof(float);
-    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
-
-    int outputsPerTG = 32;
-    int numThreadgroups = (N + outputsPerTG - 1) / outputsPerTG;
-    MTLSize threadgroups = MTLSizeMake(numThreadgroups, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(256, 1, 1);
-
-    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
-    finish_encode(encoder, cmdBuffer, shouldCommit);
-}
-
-// =============================================================================
-// Q4_K FUSED C DISPATCH FUNCTIONS
-// =============================================================================
-
-void metal_matvec_q4k_fused_rmsnorm_qkv_f16(void* queuePtr, void* pipelinePtr,
-                                              void* x, void* normWeight,
-                                              void* Wq, void* Wk, void* Wv,
-                                              void* outQ, void* outK, void* outV,
-                                              int qDim, int kvDim, int K, float eps) {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
-    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
-
-    id<MTLCommandBuffer> cmdBuffer;
-    bool shouldCommit;
-    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
-
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wq offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wk offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wv offset:0 atIndex:4];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)outQ offset:0 atIndex:5];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)outK offset:0 atIndex:6];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)outV offset:0 atIndex:7];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wq offset:WqOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wk offset:WkOff atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wv offset:WvOff atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)outQ offset:outQOff atIndex:5];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)outK offset:outKOff atIndex:6];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)outV offset:outVOff atIndex:7];
     [encoder setBytes:&qDim length:sizeof(qDim) atIndex:8];
     [encoder setBytes:&kvDim length:sizeof(kvDim) atIndex:9];
     [encoder setBytes:&K length:sizeof(K) atIndex:10];
@@ -14859,11 +14074,7 @@ void metal_matvec_q4k_fused_rmsnorm_qkv_f16(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matvec_q4k_fused_rmsnorm_qkv_nr2_f16(void* queuePtr, void* pipelinePtr,
-                                              void* x, void* normWeight,
-                                              void* Wq, void* Wk, void* Wv,
-                                              void* outQ, void* outK, void* outV,
-                                              int qDim, int kvDim, int K, float eps) {
+void metal_matvec_q4k_fused_rmsnorm_qkv_nr2_f16(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* Wq, uint64_t WqOff, void* Wk, uint64_t WkOff, void* Wv, uint64_t WvOff, void* outQ, uint64_t outQOff, void* outK, uint64_t outKOff, void* outV, uint64_t outVOff, int qDim, int kvDim, int K, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14872,14 +14083,14 @@ void metal_matvec_q4k_fused_rmsnorm_qkv_nr2_f16(void* queuePtr, void* pipelinePt
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wq offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wk offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wv offset:0 atIndex:4];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)outQ offset:0 atIndex:5];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)outK offset:0 atIndex:6];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)outV offset:0 atIndex:7];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wq offset:WqOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wk offset:WkOff atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wv offset:WvOff atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)outQ offset:outQOff atIndex:5];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)outK offset:outKOff atIndex:6];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)outV offset:outVOff atIndex:7];
     [encoder setBytes:&qDim length:sizeof(qDim) atIndex:8];
     [encoder setBytes:&kvDim length:sizeof(kvDim) atIndex:9];
     [encoder setBytes:&K length:sizeof(K) atIndex:10];
@@ -14902,13 +14113,7 @@ void metal_matvec_q4k_fused_rmsnorm_qkv_nr2_f16(void* queuePtr, void* pipelinePt
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matvec_q4k_fused_rmsnorm_qkv_rope_scatter_nr2_f16(void* queuePtr, void* pipelinePtr,
-                                                          void* x, void* normWeight,
-                                                          void* Wq, void* Wk, void* Wv,
-                                                          void* outQ, void* kCache, void* vCache,
-                                                          int qDim, int kvDim, int K, float eps,
-                                                          int headDim, int ropeDim, int startPos,
-                                                          float theta, int maxSeqLen, int seqPos) {
+void metal_matvec_q4k_fused_rmsnorm_qkv_rope_scatter_nr2_f16(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* Wq, uint64_t WqOff, void* Wk, uint64_t WkOff, void* Wv, uint64_t WvOff, void* outQ, uint64_t outQOff, void* kCache, uint64_t kCacheOff, void* vCache, uint64_t vCacheOff, int qDim, int kvDim, int K, float eps, int headDim, int ropeDim, int startPos, float theta, int maxSeqLen, int seqPos) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14917,14 +14122,14 @@ void metal_matvec_q4k_fused_rmsnorm_qkv_rope_scatter_nr2_f16(void* queuePtr, voi
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wq offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wk offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wv offset:0 atIndex:4];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)outQ offset:0 atIndex:5];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)kCache offset:0 atIndex:6];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)vCache offset:0 atIndex:7];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wq offset:WqOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wk offset:WkOff atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wv offset:WvOff atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)outQ offset:outQOff atIndex:5];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)kCache offset:kCacheOff atIndex:6];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)vCache offset:vCacheOff atIndex:7];
     [encoder setBytes:&qDim length:sizeof(qDim) atIndex:8];
     [encoder setBytes:&kvDim length:sizeof(kvDim) atIndex:9];
     [encoder setBytes:&K length:sizeof(K) atIndex:10];
@@ -14953,13 +14158,7 @@ void metal_matvec_q4k_fused_rmsnorm_qkv_rope_scatter_nr2_f16(void* queuePtr, voi
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matvec_q4k_fused_rmsnorm_qkv_rope_scatter_f16(void* queuePtr, void* pipelinePtr,
-                                                          void* x, void* normWeight,
-                                                          void* Wq, void* Wk, void* Wv,
-                                                          void* outQ, void* kCache, void* vCache,
-                                                          int qDim, int kvDim, int K, float eps,
-                                                          int headDim, int ropeDim, int startPos,
-                                                          float theta, int maxSeqLen, int seqPos) {
+void metal_matvec_q4k_fused_rmsnorm_qkv_rope_scatter_f16(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* Wq, uint64_t WqOff, void* Wk, uint64_t WkOff, void* Wv, uint64_t WvOff, void* outQ, uint64_t outQOff, void* kCache, uint64_t kCacheOff, void* vCache, uint64_t vCacheOff, int qDim, int kvDim, int K, float eps, int headDim, int ropeDim, int startPos, float theta, int maxSeqLen, int seqPos) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -14968,14 +14167,14 @@ void metal_matvec_q4k_fused_rmsnorm_qkv_rope_scatter_f16(void* queuePtr, void* p
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wq offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wk offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)Wv offset:0 atIndex:4];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)outQ offset:0 atIndex:5];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)kCache offset:0 atIndex:6];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)vCache offset:0 atIndex:7];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wq offset:WqOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wk offset:WkOff atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)Wv offset:WvOff atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)outQ offset:outQOff atIndex:5];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)kCache offset:kCacheOff atIndex:6];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)vCache offset:vCacheOff atIndex:7];
     [encoder setBytes:&qDim length:sizeof(qDim) atIndex:8];
     [encoder setBytes:&kvDim length:sizeof(kvDim) atIndex:9];
     [encoder setBytes:&K length:sizeof(K) atIndex:10];
@@ -15008,10 +14207,7 @@ void metal_matvec_q4k_fused_rmsnorm_qkv_rope_scatter_f16(void* queuePtr, void* p
 // Dispatch-reducing fused kernel C dispatch functions
 // =============================================================================
 
-void metal_matvec_q4k_fused_rmsnorm_out_f32(void* queuePtr, void* pipelinePtr,
-                                              void* x, void* normWeight,
-                                              void* W, void* C,
-                                              int N, int K, float eps) {
+void metal_matvec_q4k_fused_rmsnorm_out_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* W, uint64_t WOff, void* C, uint64_t COff, int N, int K, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -15020,10 +14216,10 @@ void metal_matvec_q4k_fused_rmsnorm_out_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W offset:WOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:3];
     [encoder setBytes:&N length:sizeof(N) atIndex:4];
     [encoder setBytes:&K length:sizeof(K) atIndex:5];
     [encoder setBytes:&eps length:sizeof(eps) atIndex:6];
@@ -15043,10 +14239,7 @@ void metal_matvec_q4k_fused_rmsnorm_out_f32(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matvec_q4k_fused_silumul_add_f32(void* queuePtr, void* pipelinePtr,
-                                              void* gate, void* up,
-                                              void* W, void* C,
-                                              int N, int K) {
+void metal_matvec_q4k_fused_silumul_add_f32(void* queuePtr, void* pipelinePtr, void* gate, uint64_t gateOff, void* up, uint64_t upOff, void* W, uint64_t WOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -15055,10 +14248,10 @@ void metal_matvec_q4k_fused_silumul_add_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)gate offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)up offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)gate offset:gateOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)up offset:upOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W offset:WOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:3];
     [encoder setBytes:&N length:sizeof(N) atIndex:4];
     [encoder setBytes:&K length:sizeof(K) atIndex:5];
 
@@ -15077,10 +14270,7 @@ void metal_matvec_q4k_fused_silumul_add_f32(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matvec_q4k_fused_rmsnorm_mlp_f32(void* queuePtr, void* pipelinePtr,
-                                              void* x, void* normWeight,
-                                              void* W1, void* W3, void* out,
-                                              int N, int K, float eps) {
+void metal_matvec_q4k_fused_rmsnorm_mlp_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* W1, uint64_t W1Off, void* W3, uint64_t W3Off, void* out, uint64_t outOff, int N, int K, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -15089,11 +14279,11 @@ void metal_matvec_q4k_fused_rmsnorm_mlp_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:W1Off atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:W3Off atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:4];
     [encoder setBytes:&N length:sizeof(N) atIndex:5];
     [encoder setBytes:&K length:sizeof(K) atIndex:6];
     [encoder setBytes:&eps length:sizeof(eps) atIndex:7];
@@ -15112,10 +14302,7 @@ void metal_matvec_q4k_fused_rmsnorm_mlp_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // FP16-output variant: identical dispatch, different pipeline (half* output).
-void metal_matvec_q4k_fused_rmsnorm_mlp_f16out(void* queuePtr, void* pipelinePtr,
-                                                 void* x, void* normWeight,
-                                                 void* W1, void* W3, void* out,
-                                                 int N, int K, float eps) {
+void metal_matvec_q4k_fused_rmsnorm_mlp_f16out(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* W1, uint64_t W1Off, void* W3, uint64_t W3Off, void* out, uint64_t outOff, int N, int K, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -15124,11 +14311,11 @@ void metal_matvec_q4k_fused_rmsnorm_mlp_f16out(void* queuePtr, void* pipelinePtr
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:W1Off atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:W3Off atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:4];
     [encoder setBytes:&N length:sizeof(N) atIndex:5];
     [encoder setBytes:&K length:sizeof(K) atIndex:6];
     [encoder setBytes:&eps length:sizeof(eps) atIndex:7];
@@ -15146,10 +14333,7 @@ void metal_matvec_q4k_fused_rmsnorm_mlp_f16out(void* queuePtr, void* pipelinePtr
 }
 
 // NR1 variant dispatch: 8 outputs per TG (1 per SG) instead of 32 (4 per SG).
-void metal_matvec_q4k_fused_rmsnorm_mlp_nr1_f32(void* queuePtr, void* pipelinePtr,
-                                                   void* x, void* normWeight,
-                                                   void* W1, void* W3, void* out,
-                                                   int N, int K, float eps) {
+void metal_matvec_q4k_fused_rmsnorm_mlp_nr1_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* W1, uint64_t W1Off, void* W3, uint64_t W3Off, void* out, uint64_t outOff, int N, int K, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -15158,11 +14342,11 @@ void metal_matvec_q4k_fused_rmsnorm_mlp_nr1_f32(void* queuePtr, void* pipelinePt
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:W1Off atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:W3Off atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:4];
     [encoder setBytes:&N length:sizeof(N) atIndex:5];
     [encoder setBytes:&K length:sizeof(K) atIndex:6];
     [encoder setBytes:&eps length:sizeof(eps) atIndex:7];
@@ -15180,10 +14364,7 @@ void metal_matvec_q4k_fused_rmsnorm_mlp_nr1_f32(void* queuePtr, void* pipelinePt
 }
 
 // NR1 FP16-output variant.
-void metal_matvec_q4k_fused_rmsnorm_mlp_nr1_f16out(void* queuePtr, void* pipelinePtr,
-                                                      void* x, void* normWeight,
-                                                      void* W1, void* W3, void* out,
-                                                      int N, int K, float eps) {
+void metal_matvec_q4k_fused_rmsnorm_mlp_nr1_f16out(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* normWeight, uint64_t normWeightOff, void* W1, uint64_t W1Off, void* W3, uint64_t W3Off, void* out, uint64_t outOff, int N, int K, float eps) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -15192,11 +14373,11 @@ void metal_matvec_q4k_fused_rmsnorm_mlp_nr1_f16out(void* queuePtr, void* pipelin
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:0 atIndex:3];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:W1Off atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:W3Off atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:4];
     [encoder setBytes:&N length:sizeof(N) atIndex:5];
     [encoder setBytes:&K length:sizeof(K) atIndex:6];
     [encoder setBytes:&eps length:sizeof(eps) atIndex:7];
@@ -15213,9 +14394,7 @@ void metal_matvec_q4k_fused_rmsnorm_mlp_nr1_f16out(void* queuePtr, void* pipelin
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matvec_q4k_fused_mlp_f32(void* queuePtr, void* pipelinePtr,
-                                     void* x, void* W1, void* W3, void* out,
-                                     int N, int K) {
+void metal_matvec_q4k_fused_mlp_f32(void* queuePtr, void* pipelinePtr, void* x, uint64_t xOff, void* W1, uint64_t W1Off, void* W3, uint64_t W3Off, void* out, uint64_t outOff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -15224,10 +14403,10 @@ void metal_matvec_q4k_fused_mlp_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:0 atIndex:2];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W1 offset:W1Off atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)W3 offset:W3Off atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
     [encoder setBytes:&N length:sizeof(N) atIndex:4];
     [encoder setBytes:&K length:sizeof(K) atIndex:5];
 
@@ -15240,9 +14419,7 @@ void metal_matvec_q4k_fused_mlp_f32(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matvec_q4k_f16in_f32(void* queuePtr, void* pipelinePtr,
-                                 void* A, void* B, void* C,
-                                 int N, int K) {
+void metal_matvec_q4k_f16in_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -15251,9 +14428,9 @@ void metal_matvec_q4k_f16in_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -15267,9 +14444,7 @@ void metal_matvec_q4k_f16in_f32(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matvec_q4k_f16in_add_f32(void* queuePtr, void* pipelinePtr,
-                                     void* A, void* B, void* C,
-                                     int N, int K) {
+void metal_matvec_q4k_f16in_add_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -15278,9 +14453,9 @@ void metal_matvec_q4k_f16in_add_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -15294,9 +14469,7 @@ void metal_matvec_q4k_f16in_add_f32(void* queuePtr, void* pipelinePtr,
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }
 
-void metal_matvec_q4k_add_f32(void* queuePtr, void* pipelinePtr,
-                               void* A, void* B, void* C,
-                               int N, int K) {
+void metal_matvec_q4k_add_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -15305,9 +14478,9 @@ void metal_matvec_q4k_add_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -15322,9 +14495,7 @@ void metal_matvec_q4k_add_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // Q4_K NR4 F16-input dispatch: 32 outputs per threadgroup (4 per simdgroup)
-void metal_matvec_q4k_nr4_f16in_f32(void* queuePtr, void* pipelinePtr,
-                                      void* A, void* B, void* C,
-                                      int N, int K) {
+void metal_matvec_q4k_nr4_f16in_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -15333,9 +14504,9 @@ void metal_matvec_q4k_nr4_f16in_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
@@ -15350,9 +14521,7 @@ void metal_matvec_q4k_nr4_f16in_f32(void* queuePtr, void* pipelinePtr,
 }
 
 // Q4_K NR4 Add dispatch: 32 outputs per threadgroup, ADDS to output
-void metal_matvec_q4k_nr4_add_f32(void* queuePtr, void* pipelinePtr,
-                                    void* A, void* B, void* C,
-                                    int N, int K) {
+void metal_matvec_q4k_nr4_add_f32(void* queuePtr, void* pipelinePtr, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K) {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
     id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
 
@@ -15361,9 +14530,9 @@ void metal_matvec_q4k_nr4_add_f32(void* queuePtr, void* pipelinePtr,
     id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
 
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:0];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:0 atIndex:1];
-    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
