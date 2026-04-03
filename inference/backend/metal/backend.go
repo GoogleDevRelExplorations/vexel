@@ -493,9 +493,15 @@ func (b *Backend) AllocPermanent(bytes int) tensor.DevicePtr {
 
 // Free releases a Metal buffer.
 func (b *Backend) Free(ptr tensor.DevicePtr) {
-	if !ptr.IsNil() {
-		C.metal_release(unsafe.Pointer(ptr.Addr()))
+	if ptr.IsNil() {
+		return
 	}
+	// Safety check: If the pointer belongs to the scratch allocator, do NOT release it.
+	// The scratch buffer is managed by the backend and released in Close().
+	if b.scratch != nil && b.scratch.Contains(ptr) {
+		return
+	}
+	C.metal_release(unsafe.Pointer(ptr.Addr()))
 }
 
 // ResetPool returns all in-use buffers to the pool for reuse.
